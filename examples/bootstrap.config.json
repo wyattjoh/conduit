@@ -1,0 +1,31 @@
+{
+  "$schema": "../schemas/conduit-config.v1.schema.json",
+  "version": 1,
+  "secrets": [{ "name": "source-token" }],
+  "sources": [
+    {
+      "id": "upstream",
+      "provider": "synthetic",
+      "repository": "example/devenv-agents",
+      "ref": "refs/heads/main",
+      "observationModes": ["synthetic"],
+      "secretRef": "source-token"
+    }
+  ],
+  "routes": [
+    {
+      "id": "record-green",
+      "sourceId": "upstream",
+      "predicate": { "state": "green" },
+      "actionIds": ["record-revision"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "record-revision",
+      "kind": "record",
+      "label": "recorded upstream revision",
+      "secretRef": "source-token"
+    }
+  ]
+}

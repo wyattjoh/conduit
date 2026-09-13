@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://conduit.dev/schemas/conduit-config.v1.schema.json",
+  "title": "Conduit configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "secrets", "sources", "routes", "actions"],
+  "properties": {
+    "$schema": { "type": "string", "format": "uri-reference" },
+    "version": { "const": 1 },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "provider", "repository", "ref", "observationModes"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "provider": { "const": "synthetic" },
+          "repository": { "type": "string", "minLength": 1 },
+          "ref": { "type": "string", "minLength": 1 },
+          "observationModes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "const": "synthetic" }
+          },
+          "secretRef": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "sourceId", "predicate", "actionIds"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "sourceId": { "type": "string", "minLength": 1 },
+          "predicate": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "state": { "enum": ["green", "not-green"] },
+              "provider": { "const": "synthetic" },
+              "repository": { "type": "string", "minLength": 1 },
+              "ref": { "type": "string", "minLength": 1 },
+              "sha": { "type": "string", "minLength": 1 }
+            }
+          },
+          "actionIds": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "const": "record" },
+          "label": { "type": "string", "minLength": 1 },
+          "secretRef": { "type": "string", "minLength": 1 },
+          "maxOutcomeBytes": {
+            "type": "integer",
+            "minimum": 128,
+            "maximum": 1048576
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,2 +1,7 @@
 .scratch/
 .claude/worktrees/
+node_modules/
+dist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

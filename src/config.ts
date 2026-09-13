@@ -1,0 +1,621 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type {
+  ActionConfig,
+  ConduitConfig,
+  EventPredicate,
+  EventState,
+  ObservationMode,
+  RouteConfig,
+  SecretConfig,
+  SourceConfig,
+  SourceProvider,
+} from "./types.ts";
+
+const CONFIG_VERSION = 1 as const;
+const DEFAULT_OUTCOME_BYTES = 4_096;
+const MIN_OUTCOME_BYTES = 128;
+const MAX_OUTCOME_BYTES = 1_048_576;
+const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic"]);
+const OBSERVATION_MODES = new Set<ObservationMode>(["synthetic"]);
+const EVENT_STATES = new Set<EventState>(["green", "not-green"]);
+const SECRET_VALUE_KEYS = new Set([
+  "value",
+  "secret",
+  "secretValue",
+  "token",
+  "credential",
+  "path",
+  "filePath",
+]);
+
+type RawRecord = Record<string, unknown>;
+
+/**
+ * A structured validation failure raised before Conduit opens its processing loop.
+ */
+export class ConfigValidationError extends Error {
+  /** Individual validation messages in document order. */
+  readonly issues: readonly string[];
+
+  /**
+   * Create a configuration validation error.
+   *
+   * @param issues Validation messages collected from the configuration document.
+   */
+  constructor(issues: readonly string[]) {
+    super(
+      `Invalid Conduit configuration:\n${issues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+    this.name = "ConfigValidationError";
+    this.issues = issues;
+  }
+}
+
+/**
+ * Parse and validate a versioned Conduit configuration document.
+ *
+ * @param document JSON-compatible configuration input.
+ * @returns A normalized configuration with resolved defaults and a deterministic revision.
+ * @throws ConfigValidationError when the version, values, or cross-references are invalid.
+ */
+export function parseConfig(document: unknown): ConduitConfig {
+  const issues: string[] = [];
+  const root = asRecord(document, "configuration", issues);
+
+  if (root === undefined) {
+    throw new ConfigValidationError(issues);
+  }
+
+  assertKnownKeys(
+    root,
+    ["$schema", "version", "secrets", "sources", "routes", "actions"],
+    "configuration",
+    issues,
+  );
+  if (root.version !== CONFIG_VERSION) {
+    issues.push(`configuration.version must be ${CONFIG_VERSION}`);
+  }
+
+  const secrets = parseSecrets(root.secrets, issues);
+  const sources = parseSources(root.sources, issues);
+  const routes = parseRoutes(root.routes, issues);
+  const actions = parseActions(root.actions, issues);
+
+  const secretNames = new Set(secrets.map((secret) => secret.name));
+  const sourceIds = new Set(sources.map((source) => source.id));
+  const actionIds = new Set(actions.map((action) => action.id));
+
+  for (const source of sources) {
+    if (source.secretRef !== undefined && !secretNames.has(source.secretRef)) {
+      issues.push(
+        `sources.${source.id}.secretRef references unknown secret '${source.secretRef}'`,
+      );
+    }
+  }
+
+  for (const route of routes) {
+    if (!sourceIds.has(route.sourceId)) {
+      issues.push(
+        `routes.${route.id}.sourceId references unknown source '${route.sourceId}'`,
+      );
+    }
+    for (const actionId of route.actionIds) {
+      if (!actionIds.has(actionId)) {
+        issues.push(
+          `routes.${route.id}.actionIds references unknown action '${actionId}'`,
+        );
+      }
+    }
+  }
+
+  for (const action of actions) {
+    if (action.secretRef !== undefined && !secretNames.has(action.secretRef)) {
+      issues.push(
+        `actions.${action.id}.secretRef references unknown secret '${action.secretRef}'`,
+      );
+    }
+  }
+
+  if (issues.length > 0) {
+    throw new ConfigValidationError(issues);
+  }
+
+  const withoutRevision = {
+    version: CONFIG_VERSION,
+    secrets,
+    sources,
+    routes,
+    actions,
+  } satisfies Omit<ConduitConfig, "revision">;
+
+  return {
+    ...withoutRevision,
+    revision: createHash("sha256")
+      .update(JSON.stringify(withoutRevision))
+      .digest("hex"),
+  };
+}
+
+/**
+ * Read, parse, and validate a JSON configuration file.
+ *
+ * @param path Filesystem path to the JSON document.
+ * @returns A normalized configuration ready for application startup.
+ * @throws ConfigValidationError when the file cannot be parsed or fails validation.
+ */
+export function loadConfig(path: string): ConduitConfig {
+  let contents: string;
+  try {
+    contents = readFileSync(path, "utf8");
+  } catch (error) {
+    throw new ConfigValidationError([
+      `cannot read ${path}: ${errorMessage(error)}`,
+    ]);
+  }
+
+  let document: unknown;
+  try {
+    document = JSON.parse(contents) as unknown;
+  } catch (error) {
+    throw new ConfigValidationError([
+      `cannot parse ${path} as JSON: ${errorMessage(error)}`,
+    ]);
+  }
+
+  return parseConfig(document);
+}
+
+/**
+ * Serialize the effective configuration for read-only operator inspection.
+ *
+ * @param config Normalized configuration to display.
+ * @returns Pretty-printed JSON containing secret names but no secret values.
+ */
+export function configToJson(config: ConduitConfig): string {
+  return JSON.stringify(config, null, 2);
+}
+
+function parseSecrets(value: unknown, issues: string[]): SecretConfig[] {
+  const values = asArray(value, "configuration.secrets", issues);
+  if (values === undefined) {
+    return [];
+  }
+
+  const secrets: SecretConfig[] = [];
+  for (const [index, entry] of values.entries()) {
+    const path = `secrets[${index}]`;
+    const record = asRecord(entry, path, issues);
+    if (record === undefined) {
+      continue;
+    }
+
+    assertKnownKeys(record, ["name"], path, issues);
+    for (const key of SECRET_VALUE_KEYS) {
+      if (key in record) {
+        issues.push(
+          `${path}.${key} is not allowed; configuration may contain only a secret name`,
+        );
+      }
+    }
+
+    const name = requiredString(record.name, `${path}.name`, issues);
+    if (name !== undefined) {
+      secrets.push({ name });
+    }
+  }
+
+  assertUnique(
+    secrets.map((secret) => secret.name),
+    "secret name",
+    "secrets",
+    issues,
+  );
+  return secrets;
+}
+
+function parseSources(value: unknown, issues: string[]): SourceConfig[] {
+  const values = asArray(value, "configuration.sources", issues);
+  if (values === undefined) {
+    return [];
+  }
+
+  const sources: SourceConfig[] = [];
+  for (const [index, entry] of values.entries()) {
+    const path = `sources[${index}]`;
+    const record = asRecord(entry, path, issues);
+    if (record === undefined) {
+      continue;
+    }
+
+    assertKnownKeys(
+      record,
+      ["id", "provider", "repository", "ref", "observationModes", "secretRef"],
+      path,
+      issues,
+    );
+    const id = requiredString(record.id, `${path}.id`, issues);
+    const provider = enumValue(
+      record.provider,
+      SOURCE_PROVIDERS,
+      `${path}.provider`,
+      issues,
+    );
+    const repository = requiredString(
+      record.repository,
+      `${path}.repository`,
+      issues,
+    );
+    const ref = requiredString(record.ref, `${path}.ref`, issues);
+    const observationModes = parseObservationModes(
+      record.observationModes,
+      path,
+      issues,
+    );
+    const secretRef = optionalString(
+      record.secretRef,
+      `${path}.secretRef`,
+      issues,
+    );
+
+    if (
+      id !== undefined &&
+      provider !== undefined &&
+      repository !== undefined &&
+      ref !== undefined &&
+      observationModes !== undefined
+    ) {
+      if (provider === "synthetic" && !observationModes.includes("synthetic")) {
+        issues.push(
+          `${path}.observationModes must include 'synthetic' for a synthetic source`,
+        );
+      }
+      sources.push({
+        id,
+        provider,
+        repository,
+        ref,
+        observationModes,
+        secretRef,
+      });
+    }
+  }
+
+  assertUnique(
+    sources.map((source) => source.id),
+    "source id",
+    "sources",
+    issues,
+  );
+  return sources;
+}
+
+function parseObservationModes(
+  value: unknown,
+  path: string,
+  issues: string[],
+): ObservationMode[] | undefined {
+  const values = asArray(value, `${path}.observationModes`, issues);
+  if (values === undefined) {
+    return undefined;
+  }
+
+  const modes: ObservationMode[] = [];
+  for (const [index, entry] of values.entries()) {
+    const mode = enumValue(
+      entry,
+      OBSERVATION_MODES,
+      `${path}.observationModes[${index}]`,
+      issues,
+    );
+    if (mode !== undefined) {
+      modes.push(mode);
+    }
+  }
+
+  if (modes.length === 0) {
+    issues.push(
+      `${path}.observationModes must contain at least one valid mode`,
+    );
+  }
+  assertUnique(modes, "observation mode", `${path}.observationModes`, issues);
+  return modes;
+}
+
+function parseRoutes(value: unknown, issues: string[]): RouteConfig[] {
+  const values = asArray(value, "configuration.routes", issues);
+  if (values === undefined) {
+    return [];
+  }
+
+  const routes: RouteConfig[] = [];
+  for (const [index, entry] of values.entries()) {
+    const path = `routes[${index}]`;
+    const record = asRecord(entry, path, issues);
+    if (record === undefined) {
+      continue;
+    }
+
+    assertKnownKeys(
+      record,
+      ["id", "sourceId", "predicate", "actionIds"],
+      path,
+      issues,
+    );
+    const id = requiredString(record.id, `${path}.id`, issues);
+    const sourceId = requiredString(
+      record.sourceId,
+      `${path}.sourceId`,
+      issues,
+    );
+    const predicate = parsePredicate(record.predicate, path, issues);
+    const actionIds = parseStringArray(
+      record.actionIds,
+      `${path}.actionIds`,
+      issues,
+    );
+
+    if (
+      id !== undefined &&
+      sourceId !== undefined &&
+      predicate !== undefined &&
+      actionIds !== undefined
+    ) {
+      if (actionIds.length === 0) {
+        issues.push(`${path}.actionIds must contain at least one action`);
+      }
+      routes.push({ id, sourceId, predicate, actionIds });
+    }
+  }
+
+  assertUnique(
+    routes.map((route) => route.id),
+    "route id",
+    "routes",
+    issues,
+  );
+  return routes;
+}
+
+function parsePredicate(
+  value: unknown,
+  path: string,
+  issues: string[],
+): EventPredicate | undefined {
+  const record = asRecord(value, `${path}.predicate`, issues);
+  if (record === undefined) {
+    return undefined;
+  }
+
+  assertKnownKeys(
+    record,
+    ["state", "provider", "repository", "ref", "sha"],
+    `${path}.predicate`,
+    issues,
+  );
+  const state = optionalEnum(
+    record.state,
+    EVENT_STATES,
+    `${path}.predicate.state`,
+    issues,
+  );
+  const provider = optionalEnum(
+    record.provider,
+    SOURCE_PROVIDERS,
+    `${path}.predicate.provider`,
+    issues,
+  );
+  const repository = optionalString(
+    record.repository,
+    `${path}.predicate.repository`,
+    issues,
+  );
+  const ref = optionalString(record.ref, `${path}.predicate.ref`, issues);
+  const sha = optionalString(record.sha, `${path}.predicate.sha`, issues);
+
+  return { state, provider, repository, ref, sha };
+}
+
+function parseActions(value: unknown, issues: string[]): ActionConfig[] {
+  const values = asArray(value, "configuration.actions", issues);
+  if (values === undefined) {
+    return [];
+  }
+
+  const actions: ActionConfig[] = [];
+  for (const [index, entry] of values.entries()) {
+    const path = `actions[${index}]`;
+    const record = asRecord(entry, path, issues);
+    if (record === undefined) {
+      continue;
+    }
+
+    assertKnownKeys(
+      record,
+      ["id", "kind", "label", "secretRef", "maxOutcomeBytes"],
+      path,
+      issues,
+    );
+    const id = requiredString(record.id, `${path}.id`, issues);
+    const kind = record.kind;
+    const label = optionalString(record.label, `${path}.label`, issues) ?? id;
+    const secretRef = optionalString(
+      record.secretRef,
+      `${path}.secretRef`,
+      issues,
+    );
+    const maxOutcomeBytes = positiveInteger(
+      record.maxOutcomeBytes,
+      `${path}.maxOutcomeBytes`,
+      DEFAULT_OUTCOME_BYTES,
+      issues,
+    );
+
+    if (kind !== "record") {
+      issues.push(`${path}.kind must be 'record' in bootstrap phase`);
+    }
+    if (
+      id !== undefined &&
+      label !== undefined &&
+      maxOutcomeBytes !== undefined
+    ) {
+      actions.push({ id, kind: "record", label, secretRef, maxOutcomeBytes });
+    }
+  }
+
+  assertUnique(
+    actions.map((action) => action.id),
+    "action id",
+    "actions",
+    issues,
+  );
+  return actions;
+}
+
+function asRecord(
+  value: unknown,
+  path: string,
+  issues: string[],
+): RawRecord | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    issues.push(`${path} must be an object`);
+    return undefined;
+  }
+  return value as RawRecord;
+}
+
+function asArray(
+  value: unknown,
+  path: string,
+  issues: string[],
+): unknown[] | undefined {
+  if (!Array.isArray(value)) {
+    issues.push(`${path} must be an array`);
+    return undefined;
+  }
+  return value;
+}
+
+function requiredString(
+  value: unknown,
+  path: string,
+  issues: string[],
+): string | undefined {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    issues.push(`${path} must be a non-empty string`);
+    return undefined;
+  }
+  return value;
+}
+
+function optionalString(
+  value: unknown,
+  path: string,
+  issues: string[],
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return requiredString(value, path, issues);
+}
+
+function parseStringArray(
+  value: unknown,
+  path: string,
+  issues: string[],
+): string[] | undefined {
+  const values = asArray(value, path, issues);
+  if (values === undefined) {
+    return undefined;
+  }
+
+  const strings: string[] = [];
+  for (const [index, entry] of values.entries()) {
+    const string = requiredString(entry, `${path}[${index}]`, issues);
+    if (string !== undefined) {
+      strings.push(string);
+    }
+  }
+  return strings;
+}
+
+function enumValue<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<T>,
+  path: string,
+  issues: string[],
+): T | undefined {
+  if (typeof value !== "string" || !allowed.has(value as T)) {
+    issues.push(`${path} must be one of: ${[...allowed].join(", ")}`);
+    return undefined;
+  }
+  return value as T;
+}
+
+function optionalEnum<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<T>,
+  path: string,
+  issues: string[],
+): T | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return enumValue(value, allowed, path, issues);
+}
+
+function positiveInteger(
+  value: unknown,
+  path: string,
+  defaultValue: number,
+  issues: string[],
+): number | undefined {
+  if (value === undefined) {
+    return defaultValue;
+  }
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_OUTCOME_BYTES ||
+    value > MAX_OUTCOME_BYTES
+  ) {
+    issues.push(
+      `${path} must be an integer from ${MIN_OUTCOME_BYTES} through ${MAX_OUTCOME_BYTES}`,
+    );
+    return undefined;
+  }
+  return value;
+}
+
+function assertKnownKeys(
+  record: RawRecord,
+  allowed: readonly string[],
+  path: string,
+  issues: string[],
+): void {
+  const allowedKeys = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      issues.push(`${path}.${key} is not recognized`);
+    }
+  }
+}
+
+function assertUnique(
+  values: readonly string[],
+  noun: string,
+  path: string,
+  issues: string[],
+): void {
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) {
+      issues.push(`${path} contains duplicate ${noun} '${value}'`);
+    }
+    seen.add(value);
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

@@ -1,0 +1,14 @@
+{
+  "receiptId": "synthetic-receipt-001",
+  "deliveryId": "synthetic-delivery-001",
+  "sourceId": "upstream",
+  "provider": "synthetic",
+  "repository": "example/devenv-agents",
+  "ref": "refs/heads/main",
+  "sha": "abc123",
+  "state": "green",
+  "observedAt": "2026-09-13T12:00:00.000Z",
+  "payload": {
+    "reason": "bootstrap example"
+  }
+}

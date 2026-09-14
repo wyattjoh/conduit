@@ -183,7 +183,9 @@ function makeOptions(
     maxOutcomeBytes: 512,
     githubProvider,
     githubWorkflowProvider: undefined,
+    forgejoWorkflowProvider: undefined,
     secretResolver: undefined,
+    forgejoSecretResolver: undefined,
     acquireProcessLease: true,
   };
 }
@@ -855,7 +857,9 @@ describe("github polling", () => {
       {
         githubProvider: provider,
         githubWorkflowProvider: undefined,
+        forgejoWorkflowProvider: undefined,
         secretResolver: undefined,
+        forgejoSecretResolver: undefined,
       },
     );
     const application = new ConduitApplication(

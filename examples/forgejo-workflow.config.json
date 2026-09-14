@@ -1,0 +1,34 @@
+{
+  "$schema": "../schemas/conduit-config.v1.schema.json",
+  "version": 1,
+  "secrets": [{ "name": "forgejo-workflow-token" }],
+  "sources": [
+    {
+      "id": "devenv-agents-main",
+      "provider": "synthetic",
+      "repository": "example/devenv-agents",
+      "ref": "refs/heads/main",
+      "observationModes": ["synthetic"]
+    }
+  ],
+  "routes": [
+    {
+      "id": "dispatch-consumer-update",
+      "sourceId": "devenv-agents-main",
+      "predicate": { "state": "green" },
+      "actionIds": ["dispatch-update-agents"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "dispatch-update-agents",
+      "kind": "workflow-dispatch",
+      "provider": "forgejo",
+      "repository": "example/consumer",
+      "workflow": "update-agents.yml",
+      "ref": "main",
+      "inputs": { "upstreamRevision": "${event.sha}" },
+      "secretRef": "forgejo-workflow-token"
+    }
+  ]
+}

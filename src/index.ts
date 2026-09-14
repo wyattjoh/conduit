@@ -26,9 +26,25 @@ export {
 } from "./github.ts";
 export type { GitHubWorkflowErrorKind } from "./github.ts";
 export {
+  ForgejoWorkflowProviderError,
+  WorkflowProviderError,
+  classifyWorkflowProviderError,
+  classifyWorkflowProviderError as classifyForgejoWorkflowProviderError,
+  parseWorkflowDispatchResponse,
+  parseWorkflowDispatchResponse as parseForgejoWorkflowDispatchResponse,
+  parseWorkflowLookupResponse,
+  parseWorkflowLookupResponse as parseForgejoWorkflowLookupResponse,
+  parseWorkflowReconciliationResponse,
+  parseWorkflowReconciliationResponse as parseForgejoWorkflowReconciliationResponse,
+} from "./workflows.ts";
+export type { WorkflowErrorKind } from "./workflows.ts";
+export type { WorkflowErrorKind as ForgejoWorkflowErrorKind } from "./workflows.ts";
+export {
   DefaultActionExecutor,
+  ForgejoWorkflowDispatchExecutor,
   GitHubWorkflowDispatchExecutor,
   RecordingActionExecutor,
+  WorkflowDispatchExecutor,
 } from "./executors.ts";
 export {
   EventLedger,
@@ -60,6 +76,14 @@ export type {
   EventPredicate,
   EventSnapshot,
   EventState,
+  ForgejoWorkflowDispatchActionConfig,
+  ForgejoWorkflowDispatchRequest,
+  ForgejoWorkflowDispatchResponse,
+  ForgejoWorkflowLookupRequest,
+  ForgejoWorkflowLookupResponse,
+  ForgejoWorkflowProvider,
+  ForgejoWorkflowReconciliationRequest,
+  ForgejoWorkflowReconciliationResponse,
   GitHubCheckConclusion,
   GitHubCheckRun,
   GitHubCheckStatus,
@@ -96,5 +120,14 @@ export type {
   SourceProvider,
   SourceReceipt,
   SecretResolver,
+  WorkflowDispatchActionConfig,
+  WorkflowDispatchRequest,
+  WorkflowDispatchResponse,
   WorkflowInputs,
+  WorkflowLookupRequest,
+  WorkflowLookupResponse,
+  WorkflowProvider,
+  WorkflowProviderName,
+  WorkflowReconciliationRequest,
+  WorkflowReconciliationResponse,
 } from "./types.ts";

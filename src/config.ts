@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import type {
   ActionConfig,
   ConduitConfig,
-  GitHubWorkflowDispatchActionConfig,
   EventPredicate,
   EventState,
   ObservationMode,
@@ -11,7 +10,9 @@ import type {
   SecretConfig,
   SourceConfig,
   SourceProvider,
+  WorkflowDispatchActionConfig,
   WorkflowInputs,
+  WorkflowProviderName,
 } from "./types.ts";
 
 const CONFIG_VERSION = 1 as const;
@@ -29,6 +30,7 @@ const MAX_WORKFLOW_INPUT_VALUE_BYTES = 1_024;
 const MAX_WORKFLOW_INPUTS_BYTES = 8_192;
 const MAX_WORKFLOW_FIELD_BYTES = 512;
 const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic", "github"]);
+const WORKFLOW_PROVIDERS = new Set<WorkflowProviderName>(["github", "forgejo"]);
 const OBSERVATION_MODES = new Set<ObservationMode>(["synthetic", "poll"]);
 const EVENT_STATES = new Set<EventState>(["green", "not-green"]);
 const SECRET_VALUE_KEYS = new Set([
@@ -533,8 +535,9 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
         path,
         issues,
       );
-      const provider = requiredString(
+      const provider = enumValue(
         record.provider,
+        WORKFLOW_PROVIDERS,
         `${path}.provider`,
         issues,
       );
@@ -563,9 +566,6 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
         issues,
       );
 
-      if (provider !== undefined && provider !== "github") {
-        issues.push(`${path}.provider must be 'github'`);
-      }
       if (
         id !== undefined &&
         label !== undefined &&
@@ -575,20 +575,20 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
         ref !== undefined &&
         inputs !== undefined &&
         secretRef !== undefined &&
-        provider === "github"
+        provider !== undefined
       ) {
         actions.push({
           id,
           kind,
           label,
-          provider: "github",
+          provider,
           repository,
           workflow,
           ref,
           inputs,
           secretRef,
           maxOutcomeBytes,
-        } satisfies GitHubWorkflowDispatchActionConfig);
+        } satisfies WorkflowDispatchActionConfig);
       }
       continue;
     }

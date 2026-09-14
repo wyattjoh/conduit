@@ -15,12 +15,13 @@ Conduit is a portable Bun and TypeScript service for turning trusted source obse
 - `src/config.ts` owns versioned configuration parsing and cross-reference validation.
 - `src/ledger.ts` owns transactional SQLite state and lease recovery.
 - `src/routing.ts` owns canonical event identity and deterministic route selection.
-- `src/github.ts` owns the injected GitHub polling and workflow-provider contracts, exact-check evaluation, and bounded provider errors.
+- `src/github.ts` owns the injected GitHub polling contract, exact-check evaluation, and bounded source errors.
+- `src/workflows.ts` owns the provider-neutral workflow-dispatch contract, response validation, and bounded provider errors.
 - `src/application.ts` composes the domain modules and source polling seam.
-- `src/executors.ts` contains the recording adapter, default action registry, and GitHub workflow-dispatch executor.
+- `src/executors.ts` contains the recording adapter, provider-neutral workflow executor, default action registry, and forge-specific executor bindings.
 - `src/cli.ts` is the operator-facing executable.
 
-The current phase supports synthetic observations, injected GitHub polling, recording actions, and injected GitHub workflow dispatch. Workflow credentials are resolved only at execution time; do not add live network clients, host reconciliation, or agent authority without an explicit ticket.
+The current phase supports synthetic observations, injected GitHub polling, recording actions, and injected GitHub or Forgejo workflow dispatch through one provider-neutral contract. Credentials are independently resolved only at execution time; do not add live network clients, host reconciliation, or agent authority without an explicit ticket.
 
 ## TypeScript conventions
 

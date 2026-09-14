@@ -7,6 +7,7 @@ import {
   defaultApplicationOptions,
   loadConfig,
   parseSourceReceipt,
+  type ForgejoWorkflowProvider,
   type GitHubSourceProvider,
   type GitHubWorkflowProvider,
   type SecretResolver,
@@ -20,8 +21,12 @@ export interface CliDependencies {
   readonly githubProvider: GitHubSourceProvider | undefined;
   /** Injected GitHub workflow provider, or undefined when dispatch is unavailable. */
   readonly githubWorkflowProvider: GitHubWorkflowProvider | undefined;
-  /** Runtime named-secret resolver, or undefined when dispatch is unavailable. */
+  /** Injected Forgejo workflow provider, or undefined when dispatch is unavailable. */
+  readonly forgejoWorkflowProvider: ForgejoWorkflowProvider | undefined;
+  /** Runtime named-secret resolver for GitHub and compatibility callers. */
   readonly secretResolver: SecretResolver | undefined;
+  /** Runtime named-secret resolver scoped to Forgejo actions, or undefined when unavailable. */
+  readonly forgejoSecretResolver: SecretResolver | undefined;
 }
 
 /**
@@ -36,7 +41,9 @@ export async function runCli(
   dependencies: CliDependencies = {
     githubProvider: undefined,
     githubWorkflowProvider: undefined,
+    forgejoWorkflowProvider: undefined,
     secretResolver: undefined,
+    forgejoSecretResolver: undefined,
   },
 ): Promise<number> {
   const [command, ...argumentsAfterCommand] = argv;
@@ -81,7 +88,9 @@ async function loadCliDependencies(
   const command = argv[0];
   let githubProvider: GitHubSourceProvider | undefined;
   let githubWorkflowProvider: GitHubWorkflowProvider | undefined;
+  let forgejoWorkflowProvider: ForgejoWorkflowProvider | undefined;
   let secretResolver: SecretResolver | undefined;
+  let forgejoSecretResolver: SecretResolver | undefined;
 
   if (command === "poll") {
     const modulePath = flag(argv, "--provider-module");
@@ -98,35 +107,117 @@ async function loadCliDependencies(
   }
 
   if (command === "ingest" || command === "run") {
-    const modulePath = flag(argv, "--workflow-provider-module");
-    if (modulePath !== undefined) {
-      const loaded = await loadModule(modulePath);
-      const provider = loaded.githubWorkflowProvider ?? loaded.default;
-      if (!isGitHubWorkflowProvider(provider)) {
+    const compatibilityModulePath = flag(argv, "--workflow-provider-module");
+    if (compatibilityModulePath !== undefined) {
+      const loaded = await loadModule(compatibilityModulePath);
+      const provider =
+        loaded.githubWorkflowProvider ??
+        loaded.workflowProvider ??
+        loaded.default;
+      const forgejoProvider = loaded.forgejoWorkflowProvider;
+      if (provider !== undefined && !isWorkflowProvider(provider)) {
         throw new Error(
-          `workflow provider module ${modulePath} must export a GitHubWorkflowProvider as 'githubWorkflowProvider' or default`,
+          `workflow provider module ${compatibilityModulePath} must export a GitHubWorkflowProvider as 'githubWorkflowProvider' or default`,
         );
       }
-      githubWorkflowProvider = provider;
+      if (provider !== undefined) {
+        githubWorkflowProvider = provider;
+      }
+      if (
+        forgejoProvider !== undefined &&
+        !isWorkflowProvider(forgejoProvider)
+      ) {
+        throw new Error(
+          `workflow provider module ${compatibilityModulePath} must export a ForgejoWorkflowProvider as 'forgejoWorkflowProvider'`,
+        );
+      }
+      if (forgejoProvider !== undefined) {
+        forgejoWorkflowProvider = forgejoProvider;
+      }
+      if (provider === undefined && forgejoProvider === undefined) {
+        throw new Error(
+          `workflow provider module ${compatibilityModulePath} must export a GitHubWorkflowProvider as 'githubWorkflowProvider' or default`,
+        );
+      }
     }
+
+    const githubModulePath = flag(argv, "--github-workflow-provider-module");
+    if (githubModulePath !== undefined) {
+      githubWorkflowProvider = await loadWorkflowProvider(
+        githubModulePath,
+        "githubWorkflowProvider",
+        "GitHubWorkflowProvider",
+      );
+    }
+    const forgejoModulePath = flag(argv, "--forgejo-workflow-provider-module");
+    if (forgejoModulePath !== undefined) {
+      forgejoWorkflowProvider = await loadWorkflowProvider(
+        forgejoModulePath,
+        "forgejoWorkflowProvider",
+        "ForgejoWorkflowProvider",
+      );
+    }
+
     const resolverModulePath = flag(argv, "--secret-resolver-module");
     if (resolverModulePath !== undefined) {
-      const loaded = await loadModule(resolverModulePath);
-      const resolver = loaded.secretResolver ?? loaded.default;
-      if (!isSecretResolver(resolver)) {
-        throw new Error(
-          `secret resolver module ${resolverModulePath} must export a SecretResolver as 'secretResolver' or default`,
-        );
-      }
-      secretResolver = resolver;
+      secretResolver = await loadSecretResolver(
+        resolverModulePath,
+        "secretResolver",
+        "SecretResolver",
+      );
+    }
+    const forgejoResolverModulePath = flag(
+      argv,
+      "--forgejo-secret-resolver-module",
+    );
+    if (forgejoResolverModulePath !== undefined) {
+      forgejoSecretResolver = await loadSecretResolver(
+        forgejoResolverModulePath,
+        "forgejoSecretResolver",
+        "Forgejo SecretResolver",
+      );
     }
   }
 
   return {
     githubProvider,
     githubWorkflowProvider,
+    forgejoWorkflowProvider,
     secretResolver,
+    forgejoSecretResolver,
   };
+}
+
+async function loadWorkflowProvider(
+  modulePath: string,
+  exportName: string,
+  exportDescription: string,
+): Promise<GitHubWorkflowProvider> {
+  const loaded = await loadModule(modulePath);
+  const provider =
+    loaded[exportName] ?? loaded.workflowProvider ?? loaded.default;
+  if (!isWorkflowProvider(provider)) {
+    throw new Error(
+      `workflow provider module ${modulePath} must export a ${exportDescription} as '${exportName}', 'workflowProvider', or default`,
+    );
+  }
+  return provider;
+}
+
+async function loadSecretResolver(
+  modulePath: string,
+  exportName: string,
+  exportDescription: string,
+): Promise<SecretResolver> {
+  const loaded = await loadModule(modulePath);
+  const resolver =
+    loaded[exportName] ?? loaded.secretResolver ?? loaded.default;
+  if (!isSecretResolver(resolver)) {
+    throw new Error(
+      `secret resolver module ${modulePath} must export a ${exportDescription} as '${exportName}', 'secretResolver', or default`,
+    );
+  }
+  return resolver;
 }
 
 async function loadModule(path: string): Promise<Record<string, unknown>> {
@@ -145,9 +236,7 @@ function isGitHubSourceProvider(value: unknown): value is GitHubSourceProvider {
   );
 }
 
-function isGitHubWorkflowProvider(
-  value: unknown,
-): value is GitHubWorkflowProvider {
+function isWorkflowProvider(value: unknown): value is GitHubWorkflowProvider {
   if (typeof value !== "object" || value === null) {
     return false;
   }
@@ -208,9 +297,15 @@ async function runIngest(
     ...(dependencies.githubWorkflowProvider === undefined
       ? {}
       : { githubWorkflowProvider: dependencies.githubWorkflowProvider }),
+    ...(dependencies.forgejoWorkflowProvider === undefined
+      ? {}
+      : { forgejoWorkflowProvider: dependencies.forgejoWorkflowProvider }),
     ...(dependencies.secretResolver === undefined
       ? {}
       : { secretResolver: dependencies.secretResolver }),
+    ...(dependencies.forgejoSecretResolver === undefined
+      ? {}
+      : { forgejoSecretResolver: dependencies.forgejoSecretResolver }),
   });
   try {
     const ingestion = application.ingestReceipt(receipt);
@@ -275,9 +370,15 @@ async function runActions(
     ...(dependencies.githubWorkflowProvider === undefined
       ? {}
       : { githubWorkflowProvider: dependencies.githubWorkflowProvider }),
+    ...(dependencies.forgejoWorkflowProvider === undefined
+      ? {}
+      : { forgejoWorkflowProvider: dependencies.forgejoWorkflowProvider }),
     ...(dependencies.secretResolver === undefined
       ? {}
       : { secretResolver: dependencies.secretResolver }),
+    ...(dependencies.forgejoSecretResolver === undefined
+      ? {}
+      : { forgejoSecretResolver: dependencies.forgejoSecretResolver }),
   });
   try {
     const runs = await application.runPendingActions();
@@ -344,9 +445,9 @@ function readJsonFile(path: string): unknown {
 function printUsage(): void {
   console.error(`Usage:
   conduit validate --config <path>
-  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--secret-resolver-module <path>]
+  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>]
   conduit poll --config <path> [--source <id>] [--database <path>] [--provider-module <path>] [--watch]
-  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--secret-resolver-module <path>]
+  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>]
   conduit inspect --config <path> [--database <path>]`);
 }
 

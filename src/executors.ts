@@ -1,23 +1,24 @@
 import {
-  classifyGitHubWorkflowProviderError,
-  parseGitHubWorkflowDispatchResponse,
-  parseGitHubWorkflowLookupResponse,
-  parseGitHubWorkflowReconciliationResponse,
-} from "./github.ts";
+  classifyWorkflowProviderError,
+  parseWorkflowDispatchResponse,
+  parseWorkflowLookupResponse,
+  parseWorkflowReconciliationResponse,
+} from "./workflows.ts";
 
 import type {
   ActionExecutionRequest,
   ActionExecutionResult,
   ActionExecutor,
   ActionExternalEffect,
-  GitHubWorkflowDispatchRequest,
-  GitHubWorkflowDispatchResponse,
-  GitHubWorkflowProvider,
-  GitHubWorkflowReconciliationRequest,
-  GitHubWorkflowReconciliationResponse,
   JsonObject,
   RecordingInvocation,
   SecretResolver,
+  WorkflowDispatchRequest,
+  WorkflowDispatchResponse,
+  WorkflowProvider,
+  WorkflowProviderName,
+  WorkflowReconciliationRequest,
+  WorkflowReconciliationResponse,
   WorkflowInputs,
 } from "./types.ts";
 
@@ -71,27 +72,31 @@ export class RecordingActionExecutor implements ActionExecutor {
 }
 
 /**
- * Executes one configured GitHub workflow-dispatch action through injected runtime boundaries.
+ * Executes one configured workflow-dispatch action through provider-neutral runtime boundaries.
  *
  * The provider and secret resolver are deliberately supplied at construction time. No provider
  * implementation or credential lookup is embedded in the portable Conduit core.
  */
-export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
-  private readonly provider: GitHubWorkflowProvider;
+export class WorkflowDispatchExecutor implements ActionExecutor {
+  private readonly provider: WorkflowProvider;
   private readonly secretResolver: SecretResolver;
+  private readonly providerName: WorkflowProviderName;
 
   /**
-   * Create a GitHub workflow-dispatch executor.
+   * Create a workflow-dispatch executor for one forge provider.
    *
-   * @param provider Injected GitHub workflow mutation and reconciliation boundary.
-   * @param secretResolver Execution-time named-secret resolver.
+   * @param provider Injected workflow mutation and reconciliation boundary.
+   * @param secretResolver Execution-time named-secret resolver for this provider.
+   * @param providerName Provider selected by this executor.
    */
   constructor(
-    provider: GitHubWorkflowProvider,
+    provider: WorkflowProvider,
     secretResolver: SecretResolver,
+    providerName: WorkflowProviderName = "github",
   ) {
     this.provider = provider;
     this.secretResolver = secretResolver;
+    this.providerName = providerName;
   }
 
   /**
@@ -103,10 +108,18 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
   async execute(
     request: ActionExecutionRequest,
   ): Promise<ActionExecutionResult> {
+    const providerLabel = workflowProviderLabel(this.providerName);
     if (request.action.kind !== "workflow-dispatch") {
       return failedResult(
-        "GitHub workflow executor received another action kind",
+        `${providerLabel} workflow executor received another action kind`,
         "not-sent",
+      );
+    }
+    if (request.action.provider !== this.providerName) {
+      return failedResult(
+        `${providerLabel} workflow executor received another provider`,
+        "not-sent",
+        { reason: "provider-mismatch" },
       );
     }
 
@@ -115,14 +128,14 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
       credential = await this.secretResolver.resolve(request.action.secretRef);
     } catch {
       return failedResult(
-        "GitHub workflow credential could not be resolved",
+        `${providerLabel} workflow credential could not be resolved`,
         "not-sent",
         { reason: "credential-unavailable" },
       );
     }
     if (typeof credential !== "string" || credential.trim().length === 0) {
       return failedResult(
-        "GitHub workflow credential could not be resolved",
+        `${providerLabel} workflow credential could not be resolved`,
         "not-sent",
         { reason: "credential-unavailable" },
       );
@@ -131,13 +144,13 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
     const inputs = resolveWorkflowInputs(request);
     if (inputs === undefined) {
       return failedResult(
-        "GitHub workflow inputs exceeded the execution bound",
+        `${providerLabel} workflow inputs exceeded the execution bound`,
         "not-sent",
         { reason: "inputs-too-large" },
       );
     }
 
-    const providerRequest: GitHubWorkflowDispatchRequest = {
+    const providerRequest: WorkflowDispatchRequest = {
       planId: request.planId,
       attemptId: request.attemptId,
       event: request.event,
@@ -156,14 +169,14 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
       );
       if (recovered.status === "found") {
         return succeededResult(
-          "GitHub workflow dispatch was confirmed during reconciliation",
+          `${providerLabel} workflow dispatch was confirmed during reconciliation`,
           recovered.externalId ?? request.previousOutcome?.externalId,
           { reconciled: true },
         );
       }
       if (recovered.status === "unknown") {
         return recoveredResult(
-          "GitHub workflow dispatch remains uncertain",
+          `${providerLabel} workflow dispatch remains uncertain`,
           request.previousOutcome?.externalId,
         );
       }
@@ -172,14 +185,14 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
     const workflowCheck = await this.checkWorkflow(providerRequest);
     if (workflowCheck === "not-found") {
       return failedResult(
-        "Configured GitHub workflow was not found",
+        `Configured ${providerLabel} workflow was not found`,
         "not-sent",
         { reason: "workflow-not-found" },
       );
     }
     if (workflowCheck === "unknown") {
       return failedResult(
-        "GitHub workflow could not be confirmed",
+        `${providerLabel} workflow could not be confirmed`,
         "not-sent",
         { reason: "workflow-check-failed" },
       );
@@ -189,7 +202,7 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
   }
 
   private async checkWorkflow(
-    request: GitHubWorkflowDispatchRequest,
+    request: WorkflowDispatchRequest,
   ): Promise<"found" | "not-found" | "unknown"> {
     const lookupRequest = {
       repository: request.repository,
@@ -198,28 +211,34 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
       credential: request.credential,
     };
     try {
-      const response = parseGitHubWorkflowLookupResponse(
+      const response = parseWorkflowLookupResponse(
         await this.provider.getWorkflow(lookupRequest),
       );
       return response.exists ? "found" : "not-found";
-    } catch {
-      return "unknown";
+    } catch (error) {
+      const classified = classifyWorkflowProviderError(error);
+      return classified.externalEffect === "not-sent" &&
+        (classified.kind === "not-found" ||
+          classified.kind === "workflow-not-found")
+        ? "not-found"
+        : "unknown";
     }
   }
 
   private async dispatch(
-    request: GitHubWorkflowDispatchRequest,
+    request: WorkflowDispatchRequest,
   ): Promise<ActionExecutionResult> {
-    let response: GitHubWorkflowDispatchResponse;
+    const providerLabel = workflowProviderLabel(this.providerName);
+    let response: WorkflowDispatchResponse;
     try {
-      response = parseGitHubWorkflowDispatchResponse(
+      response = parseWorkflowDispatchResponse(
         await this.provider.dispatch(request),
       );
     } catch (error) {
-      const classified = classifyGitHubWorkflowProviderError(error);
+      const classified = classifyWorkflowProviderError(error);
       if (classified.externalEffect === "not-sent") {
         return failedResult(
-          "GitHub workflow dispatch was not sent",
+          `${providerLabel} workflow dispatch was not sent`,
           "not-sent",
           { reason: classified.kind },
         );
@@ -229,55 +248,58 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
 
     if (response.effect === "sent") {
       return succeededResult(
-        "GitHub workflow dispatch was accepted",
+        `${providerLabel} workflow dispatch was accepted`,
         response.externalId,
         { dispatched: true },
       );
     }
     if (response.effect === "not-sent") {
-      return failedResult("GitHub workflow dispatch was not sent", "not-sent", {
-        reason: "provider-rejected",
-      });
+      return failedResult(
+        `${providerLabel} workflow dispatch was not sent`,
+        "not-sent",
+        { reason: "provider-rejected" },
+      );
     }
     return this.reconcileUncertain(request, response.externalId);
   }
 
   private async reconcileUncertain(
-    request: GitHubWorkflowDispatchRequest,
+    request: WorkflowDispatchRequest,
     externalId: string | undefined,
   ): Promise<ActionExecutionResult> {
+    const providerLabel = workflowProviderLabel(this.providerName);
     const response = await this.reconcile(request, externalId);
     if (response.status === "found") {
       return succeededResult(
-        "GitHub workflow dispatch was confirmed during reconciliation",
+        `${providerLabel} workflow dispatch was confirmed during reconciliation`,
         response.externalId ?? externalId,
         { reconciled: true },
       );
     }
     if (response.status === "not-found") {
       return failedResult(
-        "GitHub workflow dispatch was not found after an uncertain request",
+        `${providerLabel} workflow dispatch was not found after an uncertain request`,
         "not-sent",
         { reconciled: "not-found" },
         externalId,
       );
     }
     return recoveredResult(
-      "GitHub workflow dispatch outcome is uncertain",
+      `${providerLabel} workflow dispatch outcome is uncertain`,
       response.externalId ?? externalId,
     );
   }
 
   private async reconcile(
-    request: GitHubWorkflowDispatchRequest,
+    request: WorkflowDispatchRequest,
     externalId: string | undefined,
-  ): Promise<GitHubWorkflowReconciliationResponse> {
-    const reconciliationRequest: GitHubWorkflowReconciliationRequest = {
+  ): Promise<WorkflowReconciliationResponse> {
+    const reconciliationRequest: WorkflowReconciliationRequest = {
       ...request,
       externalId,
     };
     try {
-      return parseGitHubWorkflowReconciliationResponse(
+      return parseWorkflowReconciliationResponse(
         await this.provider.reconcile(reconciliationRequest),
       );
     } catch {
@@ -287,26 +309,80 @@ export class GitHubWorkflowDispatchExecutor implements ActionExecutor {
 }
 
 /**
+ * Executes GitHub workflow-dispatch actions through the provider-neutral workflow executor.
+ */
+export class GitHubWorkflowDispatchExecutor extends WorkflowDispatchExecutor {
+  /**
+   * Create a GitHub workflow-dispatch executor.
+   *
+   * @param provider Injected GitHub workflow mutation and reconciliation boundary.
+   * @param secretResolver Execution-time named-secret resolver.
+   */
+  constructor(provider: WorkflowProvider, secretResolver: SecretResolver) {
+    super(provider, secretResolver, "github");
+  }
+}
+
+/**
+ * Executes Forgejo workflow-dispatch actions through the provider-neutral workflow executor.
+ */
+export class ForgejoWorkflowDispatchExecutor extends WorkflowDispatchExecutor {
+  /**
+   * Create a Forgejo workflow-dispatch executor.
+   *
+   * @param provider Injected Forgejo workflow mutation and reconciliation boundary.
+   * @param secretResolver Execution-time named-secret resolver.
+   */
+  constructor(provider: WorkflowProvider, secretResolver: SecretResolver) {
+    super(provider, secretResolver, "forgejo");
+  }
+}
+
+/**
  * Default action registry used when an application does not receive a custom executor.
  */
 export class DefaultActionExecutor implements ActionExecutor {
   private readonly recording = new RecordingActionExecutor();
-  private readonly workflow: GitHubWorkflowDispatchExecutor | undefined;
+  private readonly workflows = new Map<
+    WorkflowProviderName,
+    WorkflowDispatchExecutor
+  >();
 
   /**
    * Create the default executor registry.
    *
-   * @param provider GitHub workflow provider, or undefined when workflow actions are unavailable.
-   * @param secretResolver Runtime secret resolver, or undefined when workflow actions are unavailable.
+   * The first provider and resolver pair is the GitHub slot. The second pair is independently
+   * scoped to Forgejo and is registered only when both Forgejo dependencies are supplied.
+   *
+   * @param githubProvider GitHub workflow provider, or undefined when unavailable.
+   * @param githubSecretResolver GitHub or compatibility runtime secret resolver.
+   * @param forgejoProvider Forgejo workflow provider, or undefined when unavailable.
+   * @param forgejoSecretResolver Forgejo runtime secret resolver, or undefined when unavailable.
    */
   constructor(
-    provider: GitHubWorkflowProvider | undefined,
-    secretResolver: SecretResolver | undefined,
+    githubProvider: WorkflowProvider | undefined,
+    githubSecretResolver: SecretResolver | undefined,
+    forgejoProvider: WorkflowProvider | undefined = undefined,
+    forgejoSecretResolver: SecretResolver | undefined = undefined,
   ) {
-    this.workflow =
-      provider === undefined || secretResolver === undefined
-        ? undefined
-        : new GitHubWorkflowDispatchExecutor(provider, secretResolver);
+    if (githubProvider !== undefined && githubSecretResolver !== undefined) {
+      this.workflows.set(
+        "github",
+        new GitHubWorkflowDispatchExecutor(
+          githubProvider,
+          githubSecretResolver,
+        ),
+      );
+    }
+    if (forgejoProvider !== undefined && forgejoSecretResolver !== undefined) {
+      this.workflows.set(
+        "forgejo",
+        new ForgejoWorkflowDispatchExecutor(
+          forgejoProvider,
+          forgejoSecretResolver,
+        ),
+      );
+    }
   }
 
   /**
@@ -319,15 +395,22 @@ export class DefaultActionExecutor implements ActionExecutor {
     if (request.action.kind === "record") {
       return this.recording.execute(request);
     }
-    if (this.workflow === undefined) {
+    const workflow = this.workflows.get(request.action.provider);
+    if (workflow === undefined) {
       return Promise.resolve(
-        failedResult("GitHub workflow provider is not configured", "not-sent", {
-          reason: "provider-unavailable",
-        }),
+        failedResult(
+          `${workflowProviderLabel(request.action.provider)} workflow provider is not configured`,
+          "not-sent",
+          { reason: "provider-unavailable" },
+        ),
       );
     }
-    return this.workflow.execute(request);
+    return workflow.execute(request);
   }
+}
+
+function workflowProviderLabel(provider: WorkflowProviderName): string {
+  return provider === "forgejo" ? "Forgejo" : "GitHub";
 }
 
 function resolveWorkflowInputs(

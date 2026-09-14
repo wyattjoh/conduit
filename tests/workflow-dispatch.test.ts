@@ -5,12 +5,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   ConfigValidationError,
   ConduitApplication,
+  ForgejoWorkflowProviderError,
   GitHubWorkflowProviderError,
   parseConfig,
+  type ForgejoWorkflowProvider,
+  type GitHubSourceProvider,
   type GitHubWorkflowDispatchRequest,
   type GitHubWorkflowProvider,
   type GitHubWorkflowReconciliationResponse,
   type SecretResolver,
+  type WorkflowDispatchRequest,
+  type WorkflowReconciliationResponse,
   type ConduitConfig,
 } from "../src/index.ts";
 
@@ -66,6 +71,42 @@ function makeConfig(): ConduitConfig {
   });
 }
 
+function makeForgejoWorkflowAction(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    ...makeWorkflowAction(),
+    provider: "forgejo",
+    secretRef: "forgejo-token",
+    ...overrides,
+  };
+}
+
+function makeForgejoConfig(): ConduitConfig {
+  return parseConfig({
+    version: 1,
+    secrets: [{ name: "forgejo-token" }],
+    sources: [
+      {
+        id: "upstream",
+        provider: "synthetic",
+        repository: "example/devenv-agents",
+        ref: "refs/heads/main",
+        observationModes: ["synthetic"],
+      },
+    ],
+    routes: [
+      {
+        id: "dispatch-green",
+        sourceId: "upstream",
+        predicate: { state: "green" },
+        actionIds: ["dispatch-update"],
+      },
+    ],
+    actions: [makeForgejoWorkflowAction()],
+  });
+}
+
 function makeReceipt(receiptId: string, sha = "abc123") {
   return {
     receiptId,
@@ -92,7 +133,58 @@ function makeOptions(
     executor: undefined,
     githubProvider: undefined,
     githubWorkflowProvider: provider,
+    forgejoWorkflowProvider: undefined,
     secretResolver,
+    forgejoSecretResolver: undefined,
+    acquireProcessLease: true,
+    now,
+    leaseDurationMs: 1_000,
+    maxAttempts: 3,
+    retryBaseDelayMs: 10,
+    maxOutcomeBytes: 4_096,
+  };
+}
+
+function makeForgejoGitHubSourceConfig(): ConduitConfig {
+  return parseConfig({
+    version: 1,
+    secrets: [{ name: "forgejo-token" }],
+    sources: [
+      {
+        id: "upstream",
+        provider: "github",
+        repository: "example/devenv-agents",
+        ref: "refs/heads/main",
+        observationModes: ["poll"],
+      },
+    ],
+    routes: [
+      {
+        id: "dispatch-green",
+        sourceId: "upstream",
+        predicate: { state: "green" },
+        actionIds: ["dispatch-update"],
+      },
+    ],
+    actions: [makeForgejoWorkflowAction()],
+  });
+}
+
+function makeForgejoOptions(
+  databasePath: string,
+  provider: ForgejoWorkflowProvider,
+  secretResolver: SecretResolver,
+  now: () => Date,
+  githubProvider: GitHubSourceProvider | undefined = undefined,
+) {
+  return {
+    databasePath,
+    executor: undefined,
+    githubProvider,
+    githubWorkflowProvider: undefined,
+    forgejoWorkflowProvider: provider,
+    secretResolver: undefined,
+    forgejoSecretResolver: secretResolver,
     acquireProcessLease: true,
     now,
     leaseDurationMs: 1_000,
@@ -116,7 +208,20 @@ afterEach(async () => {
   );
 });
 
-describe("GitHub workflow dispatch", () => {
+describe("workflow dispatch", () => {
+  test("accepts a Forgejo target through the provider-neutral action contract", () => {
+    const config = makeForgejoConfig();
+
+    expect(config.actions[0]).toMatchObject({
+      kind: "workflow-dispatch",
+      provider: "forgejo",
+      repository: "example/consumer",
+      workflow: "update-agents.yml",
+      ref: "main",
+      secretRef: "forgejo-token",
+    });
+  });
+
   test("validates bounded typed inputs and requires a named credential", () => {
     expect(() =>
       parseConfig({
@@ -343,6 +448,387 @@ describe("GitHub workflow dispatch", () => {
     expect(JSON.stringify(snapshot)).not.toContain("runtime-only-github-token");
 
     application.close();
+  });
+
+  test("routes a green GitHub revision to Forgejo through the same action seam", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const dispatches: WorkflowDispatchRequest[] = [];
+    const provider: ForgejoWorkflowProvider = {
+      async getWorkflow() {
+        return { exists: true };
+      },
+      async dispatch(request) {
+        dispatches.push(request);
+        return { effect: "sent", externalId: "forgejo-run-from-github" };
+      },
+      async reconcile() {
+        return { status: "unknown", externalId: undefined };
+      },
+    };
+    const application = new ConduitApplication(
+      makeForgejoGitHubSourceConfig(),
+      makeForgejoOptions(
+        databasePath,
+        provider,
+        {
+          async resolve() {
+            return "runtime-only-forgejo-token";
+          },
+        },
+        () => new Date("2026-09-13T12:01:00.000Z"),
+        {
+          async poll() {
+            return {
+              status: "changed",
+              sha: "def456",
+              requiredChecks: ["build"],
+              checkRuns: [
+                {
+                  name: "build",
+                  sha: "def456",
+                  status: "completed",
+                  conclusion: "success",
+                },
+              ],
+              etag: undefined,
+              lastModified: undefined,
+              providerCursor: undefined,
+              observedAt: "2026-09-13T12:01:00.000Z",
+              deliveryId: "github-delivery-1",
+            };
+          },
+        },
+      ),
+    );
+
+    const poll = await application.pollGitHubSource("upstream");
+    const run = await application.runNextAction();
+
+    expect(poll.status).toBe("green");
+    expect(run?.status).toBe("succeeded");
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]?.event.provider).toBe("github");
+    expect(dispatches[0]?.credential).toBe("runtime-only-forgejo-token");
+
+    application.close();
+  });
+
+  test("dispatches a Forgejo workflow through the same durable action seam", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const dispatches: WorkflowDispatchRequest[] = [];
+    const resolvedNames: string[] = [];
+    const provider: ForgejoWorkflowProvider = {
+      async getWorkflow() {
+        return { exists: true };
+      },
+      async dispatch(request) {
+        dispatches.push(request);
+        return { effect: "sent", externalId: "forgejo-run-123" };
+      },
+      async reconcile() {
+        return { status: "unknown", externalId: undefined };
+      },
+    };
+    const secretResolver: SecretResolver = {
+      async resolve(name) {
+        resolvedNames.push(name);
+        return "runtime-only-forgejo-token";
+      },
+    };
+    const application = new ConduitApplication(
+      makeForgejoConfig(),
+      makeForgejoOptions(
+        databasePath,
+        provider,
+        secretResolver,
+        () => new Date("2026-09-13T12:01:00.000Z"),
+      ),
+    );
+
+    application.ingestReceipt(makeReceipt("receipt-1", "def456"));
+    const run = await application.runNextAction();
+    const snapshot = application.inspect();
+
+    expect(run?.status).toBe("succeeded");
+    expect(run?.outcome?.externalId).toBe("forgejo-run-123");
+    expect(run?.outcome?.externalEffect).toBe("sent");
+    expect(resolvedNames).toEqual(["forgejo-token"]);
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]?.repository).toBe("example/consumer");
+    expect(dispatches[0]?.workflow).toBe("update-agents.yml");
+    expect(dispatches[0]?.ref).toBe("main");
+    expect(dispatches[0]?.credential).toBe("runtime-only-forgejo-token");
+    expect(dispatches[0]?.inputs).toEqual({
+      upstreamRevision: "def456",
+      upstreamRepository: "example/devenv-agents",
+    });
+    expect(JSON.stringify(snapshot)).not.toContain(
+      "runtime-only-forgejo-token",
+    );
+
+    application.close();
+  });
+
+  test("does not reuse the GitHub resolver for Forgejo actions", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    let lookupCount = 0;
+    let githubResolverCount = 0;
+    const provider: ForgejoWorkflowProvider = {
+      async getWorkflow() {
+        lookupCount += 1;
+        return { exists: true };
+      },
+      async dispatch() {
+        return { effect: "sent", externalId: "forgejo-run-123" };
+      },
+      async reconcile() {
+        return { status: "unknown", externalId: undefined };
+      },
+    };
+    const application = new ConduitApplication(makeForgejoConfig(), {
+      ...makeForgejoOptions(
+        databasePath,
+        provider,
+        {
+          async resolve() {
+            githubResolverCount += 1;
+            return "runtime-only-github-token";
+          },
+        },
+        () => new Date("2026-09-13T12:01:00.000Z"),
+      ),
+      secretResolver: {
+        async resolve() {
+          githubResolverCount += 1;
+          return "runtime-only-github-token";
+        },
+      },
+      forgejoSecretResolver: undefined,
+    });
+
+    application.ingestReceipt(makeReceipt("receipt-1"));
+    const run = await application.runNextAction();
+
+    expect(run?.status).toBe("retrying");
+    expect(run?.externalEffect).toBe("not-sent");
+    expect(lookupCount).toBe(0);
+    expect(githubResolverCount).toBe(0);
+
+    application.close();
+  });
+
+  test("retries a known-unsent Forgejo dispatch without reconciliation", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    let now = new Date("2026-09-13T12:01:00.000Z");
+    let dispatchCount = 0;
+    let reconciliationCount = 0;
+    const provider: ForgejoWorkflowProvider = {
+      async getWorkflow() {
+        return { exists: true };
+      },
+      async dispatch() {
+        dispatchCount += 1;
+        return dispatchCount === 1
+          ? { effect: "not-sent", externalId: undefined }
+          : { effect: "sent", externalId: "forgejo-run-123" };
+      },
+      async reconcile() {
+        reconciliationCount += 1;
+        return { status: "unknown", externalId: undefined };
+      },
+    };
+    const application = new ConduitApplication(
+      makeForgejoConfig(),
+      makeForgejoOptions(
+        databasePath,
+        provider,
+        {
+          async resolve() {
+            return "runtime-only-forgejo-token";
+          },
+        },
+        () => now,
+      ),
+    );
+
+    application.ingestReceipt(makeReceipt("receipt-1"));
+    const first = await application.runNextAction();
+    now = new Date(now.getTime() + 10);
+    const second = await application.runNextAction();
+
+    expect(first?.status).toBe("retrying");
+    expect(first?.externalEffect).toBe("not-sent");
+    expect(second?.status).toBe("succeeded");
+    expect(dispatchCount).toBe(2);
+    expect(reconciliationCount).toBe(0);
+
+    application.close();
+  });
+
+  test("keeps GitHub and Forgejo credentials in their selected provider scopes", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const githubDispatches: WorkflowDispatchRequest[] = [];
+    const forgejoDispatches: WorkflowDispatchRequest[] = [];
+    const config = parseConfig({
+      version: 1,
+      secrets: [{ name: "github-token" }, { name: "forgejo-token" }],
+      sources: [
+        {
+          id: "upstream",
+          provider: "synthetic",
+          repository: "example/devenv-agents",
+          ref: "refs/heads/main",
+          observationModes: ["synthetic"],
+        },
+      ],
+      routes: [
+        {
+          id: "dispatch-green",
+          sourceId: "upstream",
+          predicate: { state: "green" },
+          actionIds: ["github-update", "forgejo-update"],
+        },
+      ],
+      actions: [
+        makeWorkflowAction({ id: "github-update" }),
+        makeForgejoWorkflowAction({ id: "forgejo-update" }),
+      ],
+    });
+    const githubWorkflowProvider: GitHubWorkflowProvider = {
+      async getWorkflow() {
+        return { exists: true };
+      },
+      async dispatch(request) {
+        githubDispatches.push(request);
+        return { effect: "sent", externalId: "github-run-123" };
+      },
+      async reconcile() {
+        return { status: "unknown", externalId: undefined };
+      },
+    };
+    const forgejoWorkflowProvider: ForgejoWorkflowProvider = {
+      async getWorkflow() {
+        return { exists: true };
+      },
+      async dispatch(request) {
+        forgejoDispatches.push(request);
+        return { effect: "sent", externalId: "forgejo-run-123" };
+      },
+      async reconcile() {
+        return { status: "unknown", externalId: undefined };
+      },
+    };
+    const resolvedNames: string[] = [];
+    const application = new ConduitApplication(config, {
+      databasePath,
+      executor: undefined,
+      githubProvider: undefined,
+      githubWorkflowProvider,
+      forgejoWorkflowProvider,
+      secretResolver: {
+        async resolve(name) {
+          resolvedNames.push(`github:${name}`);
+          return "runtime-only-github-token";
+        },
+      },
+      forgejoSecretResolver: {
+        async resolve(name) {
+          resolvedNames.push(`forgejo:${name}`);
+          return "runtime-only-forgejo-token";
+        },
+      },
+      now: () => new Date("2026-09-13T12:01:00.000Z"),
+      leaseDurationMs: 1_000,
+      maxAttempts: 3,
+      retryBaseDelayMs: 10,
+      maxOutcomeBytes: 4_096,
+      acquireProcessLease: true,
+    });
+
+    application.ingestReceipt(makeReceipt("receipt-1"));
+    const runs = await application.runPendingActions();
+
+    expect(runs.map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
+    expect(resolvedNames).toEqual([
+      "github:github-token",
+      "forgejo:forgejo-token",
+    ]);
+    expect(githubDispatches[0]?.credential).toBe("runtime-only-github-token");
+    expect(forgejoDispatches[0]?.credential).toBe("runtime-only-forgejo-token");
+    expect(JSON.stringify(application.inspect())).not.toContain(
+      "runtime-only-github-token",
+    );
+    expect(JSON.stringify(application.inspect())).not.toContain(
+      "runtime-only-forgejo-token",
+    );
+
+    application.close();
+  });
+
+  test("reconciles an uncertain Forgejo dispatch before retrying", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const reconciliationResponses: WorkflowReconciliationResponse[] = [
+      { status: "unknown", externalId: undefined },
+      { status: "found", externalId: "forgejo-run-after-restart" },
+    ];
+    let dispatchCount = 0;
+    const provider: ForgejoWorkflowProvider = {
+      async getWorkflow() {
+        return { exists: true };
+      },
+      async dispatch() {
+        dispatchCount += 1;
+        throw new ForgejoWorkflowProviderError(
+          "unavailable",
+          "transport failed after transmission",
+        );
+      },
+      async reconcile() {
+        return (
+          reconciliationResponses.shift() ?? {
+            status: "unknown",
+            externalId: undefined,
+          }
+        );
+      },
+    };
+    const secretResolver: SecretResolver = {
+      async resolve() {
+        return "runtime-only-forgejo-token";
+      },
+    };
+    const firstApplication = new ConduitApplication(
+      makeForgejoConfig(),
+      makeForgejoOptions(
+        databasePath,
+        provider,
+        secretResolver,
+        () => new Date("2026-09-13T12:01:00.000Z"),
+      ),
+    );
+
+    firstApplication.ingestReceipt(makeReceipt("receipt-1"));
+    const first = await firstApplication.runNextAction();
+    firstApplication.close();
+
+    const secondApplication = new ConduitApplication(
+      makeForgejoConfig(),
+      makeForgejoOptions(
+        databasePath,
+        provider,
+        secretResolver,
+        () => new Date("2026-09-13T12:02:00.000Z"),
+      ),
+    );
+    const second = await secondApplication.runNextAction();
+
+    expect(first?.status).toBe("retrying");
+    expect(first?.externalEffect).toBe("unknown");
+    expect(second?.status).toBe("succeeded");
+    expect(second?.outcome?.externalId).toBe("forgejo-run-after-restart");
+    expect(dispatchCount).toBe(1);
+
+    secondApplication.close();
   });
 
   test("distinguishes a known unsent failure from an uncertain dispatch before retrying", async () => {

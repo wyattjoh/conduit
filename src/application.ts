@@ -19,7 +19,6 @@ import type {
   EventState,
   GitHubPollResponse,
   GitHubSourceProvider,
-  GitHubWorkflowProvider,
   IngestionResult,
   JsonObject,
   ObservationMode,
@@ -31,6 +30,7 @@ import type {
   SourceProvider,
   SourceReceipt,
   SecretResolver,
+  WorkflowProvider,
 } from "./types.ts";
 import { DefaultActionExecutor } from "./executors.ts";
 
@@ -52,10 +52,14 @@ export interface ConduitApplicationOptions {
   readonly executor: ActionExecutor | undefined;
   /** Injected GitHub polling boundary, or undefined when polling is not used. */
   readonly githubProvider: GitHubSourceProvider | undefined;
-  /** Injected GitHub workflow mutation boundary, or undefined when workflow actions are not used. */
-  readonly githubWorkflowProvider: GitHubWorkflowProvider | undefined;
-  /** Runtime named-secret resolver, or undefined when workflow actions are not used. */
+  /** Injected GitHub workflow mutation boundary, or undefined when GitHub actions are not used. */
+  readonly githubWorkflowProvider: WorkflowProvider | undefined;
+  /** Injected Forgejo workflow mutation boundary, or undefined when Forgejo actions are not used. */
+  readonly forgejoWorkflowProvider: WorkflowProvider | undefined;
+  /** Runtime named-secret resolver for GitHub actions and compatibility callers. */
   readonly secretResolver: SecretResolver | undefined;
+  /** Runtime named-secret resolver scoped to Forgejo actions, or undefined when unavailable. */
+  readonly forgejoSecretResolver: SecretResolver | undefined;
   /** Injectable current-time function, or undefined for the system clock. */
   readonly now: Clock | undefined;
   /** Lease duration in milliseconds, or undefined for the bootstrap default. */
@@ -84,7 +88,9 @@ export function defaultApplicationOptions(
     executor: undefined,
     githubProvider: undefined,
     githubWorkflowProvider: undefined,
+    forgejoWorkflowProvider: undefined,
     secretResolver: undefined,
+    forgejoSecretResolver: undefined,
     now: undefined,
     leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
@@ -259,6 +265,8 @@ export class ConduitApplication {
       new DefaultActionExecutor(
         options.githubWorkflowProvider,
         options.secretResolver,
+        options.forgejoWorkflowProvider,
+        options.forgejoSecretResolver,
       );
     this.githubProvider = options.githubProvider;
     this.now = now;

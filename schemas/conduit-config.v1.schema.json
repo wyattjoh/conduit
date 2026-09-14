@@ -137,7 +137,7 @@
               "id": { "type": "string", "minLength": 1 },
               "kind": { "const": "workflow-dispatch" },
               "label": { "type": "string", "minLength": 1 },
-              "provider": { "const": "github" },
+              "provider": { "enum": ["github", "forgejo"] },
               "repository": {
                 "type": "string",
                 "minLength": 1,

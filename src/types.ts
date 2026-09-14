@@ -91,6 +91,11 @@ export type EventState = "green" | "not-green";
 export type ActionExternalEffect = "not-sent" | "sent" | "unknown";
 
 /**
+ * Providers that can receive a workflow-dispatch request.
+ */
+export type WorkflowProviderName = "github" | "forgejo";
+
+/**
  * Action kinds supported by the portable runtime.
  */
 export type ActionKind = "record" | "workflow-dispatch";
@@ -333,9 +338,9 @@ export interface RecordActionConfig {
 }
 
 /**
- * Configuration for a GitHub workflow-dispatch action.
+ * Configuration for a provider-neutral workflow-dispatch action.
  */
-export interface GitHubWorkflowDispatchActionConfig {
+export interface WorkflowDispatchActionConfig {
   /** Stable action identifier. */
   readonly id: string;
   /** Workflow-dispatch action kind. */
@@ -343,7 +348,7 @@ export interface GitHubWorkflowDispatchActionConfig {
   /** Human-readable label included in the bounded terminal outcome. */
   readonly label: string;
   /** Forge provider that owns the target workflow. */
-  readonly provider: "github";
+  readonly provider: WorkflowProviderName;
   /** Repository receiving the workflow dispatch. */
   readonly repository: string;
   /** Workflow file name or provider workflow identifier. */
@@ -359,11 +364,33 @@ export interface GitHubWorkflowDispatchActionConfig {
 }
 
 /**
+ * Configuration for a GitHub workflow-dispatch action.
+ *
+ * This compatibility type narrows the shared action contract to the GitHub provider.
+ */
+export type GitHubWorkflowDispatchActionConfig = Omit<
+  WorkflowDispatchActionConfig,
+  "provider"
+> & {
+  readonly provider: "github";
+};
+
+/**
+ * Configuration for a Forgejo workflow-dispatch action.
+ *
+ * This type narrows the shared action contract to the Forgejo provider.
+ */
+export type ForgejoWorkflowDispatchActionConfig = Omit<
+  WorkflowDispatchActionConfig,
+  "provider"
+> & {
+  readonly provider: "forgejo";
+};
+
+/**
  * Union of action configurations understood by the router and executors.
  */
-export type ActionConfig =
-  | RecordActionConfig
-  | GitHubWorkflowDispatchActionConfig;
+export type ActionConfig = RecordActionConfig | WorkflowDispatchActionConfig;
 
 /**
  * The normalized, versioned configuration consumed by the application.
@@ -436,9 +463,9 @@ export interface CanonicalEvent {
 }
 
 /**
- * Request used to verify that a configured GitHub workflow exists.
+ * Request used to verify that a configured workflow exists.
  */
-export interface GitHubWorkflowLookupRequest {
+export interface WorkflowLookupRequest {
   /** Repository containing the workflow. */
   readonly repository: string;
   /** Workflow file name or provider workflow identifier. */
@@ -450,20 +477,20 @@ export interface GitHubWorkflowLookupRequest {
 }
 
 /**
- * Result of a GitHub workflow existence check.
+ * Result of a workflow existence check.
  */
-export interface GitHubWorkflowLookupResponse {
+export interface WorkflowLookupResponse {
   /** Whether the requested workflow exists and is dispatchable. */
   readonly exists: boolean;
 }
 
 /**
- * Runtime-only request sent to a GitHub workflow-dispatch provider.
+ * Runtime-only request sent to a workflow-dispatch provider.
  *
  * The credential is intentionally present only at this execution boundary. It must never be
  * copied into action configuration, input snapshots, outcomes, or logs.
  */
-export interface GitHubWorkflowDispatchRequest {
+export interface WorkflowDispatchRequest {
   /** Durable action-plan identifier used as a stable reconciliation key. */
   readonly planId: string;
   /** Durable attempt identifier for correlation at the provider boundary. */
@@ -485,18 +512,17 @@ export interface GitHubWorkflowDispatchRequest {
 }
 
 /**
- * Runtime-only request used to reconcile a possibly transmitted GitHub workflow dispatch.
+ * Runtime-only request used to reconcile a possibly transmitted workflow dispatch.
  */
-export interface GitHubWorkflowReconciliationRequest
-  extends GitHubWorkflowDispatchRequest {
+export interface WorkflowReconciliationRequest extends WorkflowDispatchRequest {
   /** External run identity retained by a prior attempt, when available. */
   readonly externalId: string | undefined;
 }
 
 /**
- * Result returned by a GitHub workflow-dispatch provider.
+ * Result returned by a workflow-dispatch provider.
  */
-export interface GitHubWorkflowDispatchResponse {
+export interface WorkflowDispatchResponse {
   /** Whether the provider knows that the request was sent. */
   readonly effect: ActionExternalEffect;
   /** Provider run or request identity, when available. */
@@ -504,9 +530,9 @@ export interface GitHubWorkflowDispatchResponse {
 }
 
 /**
- * Result returned when reconciling a possibly transmitted GitHub workflow dispatch.
+ * Result returned when reconciling a possibly transmitted workflow dispatch.
  */
-export interface GitHubWorkflowReconciliationResponse {
+export interface WorkflowReconciliationResponse {
   /** Whether a matching external workflow run was found, absent, or remains uncertain. */
   readonly status: "found" | "not-found" | "unknown";
   /** Provider run or request identity, when available. */
@@ -514,25 +540,126 @@ export interface GitHubWorkflowReconciliationResponse {
 }
 
 /**
- * Injected GitHub mutation boundary used by workflow-dispatch actions.
+ * Injected provider-neutral mutation boundary used by workflow-dispatch actions.
  *
  * The provider must implement discovery, dispatch, and reconciliation so Conduit can verify the
  * target and recover safely from an uncertain external effect.
  */
-export interface GitHubWorkflowProvider {
+export interface WorkflowProvider {
   /** Confirm that the target workflow exists before sending a mutation. */
   readonly getWorkflow: (
-    request: GitHubWorkflowLookupRequest,
-  ) => Promise<GitHubWorkflowLookupResponse>;
+    request: WorkflowLookupRequest,
+  ) => Promise<WorkflowLookupResponse>;
   /** Send one workflow dispatch request. */
   readonly dispatch: (
-    request: GitHubWorkflowDispatchRequest,
-  ) => Promise<GitHubWorkflowDispatchResponse>;
+    request: WorkflowDispatchRequest,
+  ) => Promise<WorkflowDispatchResponse>;
   /** Reconcile a request whose external effect may be uncertain. */
   readonly reconcile: (
-    request: GitHubWorkflowReconciliationRequest,
-  ) => Promise<GitHubWorkflowReconciliationResponse>;
+    request: WorkflowReconciliationRequest,
+  ) => Promise<WorkflowReconciliationResponse>;
 }
+
+/**
+ * Compatibility name for the provider-neutral GitHub workflow lookup request.
+ *
+ * The request carries the target and an execution-time-only credential.
+ */
+export type GitHubWorkflowLookupRequest = WorkflowLookupRequest;
+
+/**
+ * Compatibility name for the provider-neutral GitHub workflow lookup response.
+ *
+ * The response reports whether the configured workflow can be dispatched.
+ */
+export type GitHubWorkflowLookupResponse = WorkflowLookupResponse;
+
+/**
+ * Compatibility name for the provider-neutral GitHub workflow dispatch request.
+ *
+ * The credential is present only while the injected provider call is in flight.
+ */
+export type GitHubWorkflowDispatchRequest = WorkflowDispatchRequest;
+
+/**
+ * Compatibility name for the provider-neutral GitHub reconciliation request.
+ *
+ * The request includes any external identity retained by a previous attempt.
+ */
+export type GitHubWorkflowReconciliationRequest = WorkflowReconciliationRequest;
+
+/**
+ * Compatibility name for the provider-neutral GitHub workflow dispatch response.
+ *
+ * The response distinguishes sent, not-sent, and uncertain external effects.
+ */
+export type GitHubWorkflowDispatchResponse = WorkflowDispatchResponse;
+
+/**
+ * Compatibility name for the provider-neutral GitHub reconciliation response.
+ *
+ * The response reports whether a possibly transmitted dispatch was found.
+ */
+export type GitHubWorkflowReconciliationResponse =
+  WorkflowReconciliationResponse;
+
+/**
+ * Compatibility name for the provider-neutral GitHub workflow provider.
+ *
+ * GitHub adapters implement the shared discovery, dispatch, and reconciliation contract.
+ */
+export type GitHubWorkflowProvider = WorkflowProvider;
+
+/**
+ * Forgejo workflow lookup request using the provider-neutral contract.
+ *
+ * The request carries the target and an execution-time-only credential.
+ */
+export type ForgejoWorkflowLookupRequest = WorkflowLookupRequest;
+
+/**
+ * Forgejo workflow lookup response using the provider-neutral contract.
+ *
+ * The response reports whether the configured workflow can be dispatched.
+ */
+export type ForgejoWorkflowLookupResponse = WorkflowLookupResponse;
+
+/**
+ * Forgejo workflow dispatch request using the provider-neutral contract.
+ *
+ * The credential is present only while the injected provider call is in flight.
+ */
+export type ForgejoWorkflowDispatchRequest = WorkflowDispatchRequest;
+
+/**
+ * Forgejo workflow reconciliation request using the provider-neutral contract.
+ *
+ * The request includes any external identity retained by a previous attempt.
+ */
+export type ForgejoWorkflowReconciliationRequest =
+  WorkflowReconciliationRequest;
+
+/**
+ * Forgejo workflow dispatch response using the provider-neutral contract.
+ *
+ * The response distinguishes sent, not-sent, and uncertain external effects.
+ */
+export type ForgejoWorkflowDispatchResponse = WorkflowDispatchResponse;
+
+/**
+ * Forgejo workflow reconciliation response using the provider-neutral contract.
+ *
+ * The response reports whether a possibly transmitted dispatch was found.
+ */
+export type ForgejoWorkflowReconciliationResponse =
+  WorkflowReconciliationResponse;
+
+/**
+ * Forgejo workflow provider using the provider-neutral contract.
+ *
+ * Forgejo adapters implement the shared discovery, dispatch, and reconciliation contract.
+ */
+export type ForgejoWorkflowProvider = WorkflowProvider;
 
 /**
  * Runtime secret lookup boundary.

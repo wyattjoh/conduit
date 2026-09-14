@@ -20,7 +20,7 @@ Ticket 03 and ticket 04 add provider-neutral workflow-dispatch actions for GitHu
 
 Ticket 06 unifies relay and polling delivery. A newly accepted webhook receipt is durably written and acknowledged first, then triggers one forced exact-check poll through the same serialized source, ledger, router, and action seams. Scheduled polling remains the five-minute recovery path. Both observations retain their provider delivery IDs and observation mode, while one canonical green revision still creates at most one action plan per configuration revision. Action snapshots retain route IDs, attempt history, bounded correlation evidence, and external run identities so restart recovery remains inspectable.
 
-No GitHub or Forgejo network client is bundled in the portable core. The Cloudflare relay is an independently deployed Alchemy package; Conduit consumes it through an authenticated mailbox client. Host reconciliation, agent execution, and dashboard serving remain later phases.
+No GitHub or Forgejo network client is bundled in the portable core. The Cloudflare relay is an independently deployed Alchemy package; Conduit consumes it through an authenticated mailbox client. Host reconciliation and agent execution remain later phases. Ticket 07 adds a read-only dashboard/API; it does not add forge clients, host authority, or browser mutations.
 
 ## Configuration
 
@@ -74,6 +74,30 @@ The public relay contract is deliberately narrow:
 
 Local tests use `InMemoryRelayStorage` and an injected `RelayTransport`; no Cloudflare, GitHub, or live credentials are needed. A deployment operator supplies `CONDUIT_GITHUB_WEBHOOK_SECRET` and `CONDUIT_MAILBOX_TOKEN` only to the Alchemy deployment environment.
 
+## Tailnet dashboard
+
+`src/dashboard.ts` projects the existing `ConduitApplication.inspect()` result into a bounded read-only JSON model. It includes effective sources, routes, actions, derived polling schedules, named secret references, source health and redacted cursors, relay lag or an explicit unknown state, queue depth, recent canonical events, route fan-out, action attempts, retry timing, external run IDs, terminal evidence, and blockers. Targets and agent templates are explicit empty collections until those phases exist.
+
+The browser client is a React single-page application built by `bun run build:dashboard`. The dashboard handler exposes only these `GET` routes:
+
+- `/` — the dashboard shell;
+- `/dashboard.js` — the compiled browser client (or a safe read-only fallback); and
+- `/api/dashboard` — the JSON projection, with an optional bounded `limit` query parameter.
+
+Unknown paths return `404`; mutation methods return `405` on known dashboard paths and never inspect the application. There are no dashboard dispatch, retry, approval, configuration-edit, or webhook endpoints. The response uses `Cache-Control: no-store`, includes only named secret references, and redacts sensitive payload/evidence keys and credential-directory/path values. The browser keeps only this safe projection in client state. Each projected action can also be sent to an injected structured lifecycle logger; its JSON record carries the same receipt, event, route, action, plan, attempt, and external-run identifiers without evidence or credentials.
+
+The CLI dashboard command is loopback-safe by default and does not acquire the SQLite writer lease:
+
+```sh
+bun run src/cli.ts dashboard \
+  --config examples/bootstrap.config.json \
+  --database .conduit.sqlite \
+  --host 127.0.0.1 \
+  --port 8787
+```
+
+The listener accepts only `localhost`, IPv4 loopback (`127.0.0.0/8`), Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6 (`fd7a:115c:a1e0::/48`), or an explicit `*.ts.net` MagicDNS name; wildcard, private, arbitrary public, and other DNS hosts are rejected before binding. The safe default is loopback. For tailnet access, bind the listener to a validated Tailscale address or keep it on loopback behind a tailnet-only proxy. Public GitHub webhook traffic remains on the separate Cloudflare relay surface; the dashboard never contacts Cloudflare, GitHub, Forgejo, or any other live service.
+
 ## Operator CLI
 
 Validate effective configuration:
@@ -125,4 +149,4 @@ bun install --frozen-lockfile
 bun run ci
 ```
 
-The CI command runs formatting, linting, strict typechecking, the Bun test suite, and the Bun build. The same commands are declared in `.github/workflows/ci.yml`.
+The CI command runs formatting, linting, strict typechecking, the Bun test suite, the React dashboard bundle, and the Bun build. The same commands are declared in `.github/workflows/ci.yml`.

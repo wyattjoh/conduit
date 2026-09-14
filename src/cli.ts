@@ -4,9 +4,13 @@ import { pathToFileURL } from "node:url";
 import {
   ConduitApplication,
   configToJson,
+  createDashboardLifecycleLogger,
   defaultApplicationOptions,
+  defaultDashboardServerOptions,
   loadConfig,
   parseSourceReceipt,
+  serveDashboard,
+  type DashboardServer,
   type ForgejoWorkflowProvider,
   type GitHubSourceProvider,
   type GitHubWorkflowProvider,
@@ -62,6 +66,9 @@ export async function runCli(
     }
     if (command === "inspect") {
       return runInspect(argumentsAfterCommand);
+    }
+    if (command === "dashboard") {
+      return await runDashboard(argumentsAfterCommand);
     }
     printUsage();
     return 1;
@@ -389,6 +396,45 @@ async function runActions(
   return 0;
 }
 
+async function runDashboard(argv: readonly string[]): Promise<number> {
+  const config = loadConfig(requiredFlag(argv, "--config"));
+  const databasePath = flag(argv, "--database") ?? ".conduit.sqlite";
+  const defaults = defaultDashboardServerOptions();
+  const portValue = flag(argv, "--port");
+  const port = portValue === undefined ? defaults.port : parsePort(portValue);
+  const scriptPath = resolve(import.meta.dir, "../dist/dashboard/dashboard.js");
+  const application = new ConduitApplication(config, {
+    ...defaultApplicationOptions(databasePath),
+    acquireProcessLease: false,
+  });
+  let server: DashboardServer | undefined;
+  try {
+    server = serveDashboard(application, {
+      ...defaults,
+      host: flag(argv, "--host") ?? defaults.host,
+      port,
+      dashboardScript: loadBundledDashboardScript(scriptPath),
+      logger: createDashboardLifecycleLogger((line) => console.log(line)),
+    });
+    console.log(JSON.stringify({ url: server.url }, null, 2));
+    await waitForShutdown();
+  } finally {
+    if (server !== undefined) {
+      await server.stop();
+    }
+    application.close();
+  }
+  return 0;
+}
+
+function loadBundledDashboardScript(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 function runInspect(argv: readonly string[]): number {
   const config = loadConfig(requiredFlag(argv, "--config"));
   const databasePath = flag(argv, "--database") ?? ".conduit.sqlite";
@@ -428,6 +474,17 @@ function hasFlag(argv: readonly string[], name: string): boolean {
   return argv.includes(name);
 }
 
+function parsePort(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new Error("--port must be a decimal TCP port");
+  }
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+    throw new Error("--port must be an integer from 1 through 65535");
+  }
+  return port;
+}
+
 function readJsonFile(path: string): unknown {
   let contents: string;
   try {
@@ -448,7 +505,8 @@ function printUsage(): void {
   conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>]
   conduit poll --config <path> [--source <id>] [--database <path>] [--provider-module <path>] [--watch]
   conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>]
-  conduit inspect --config <path> [--database <path>]`);
+  conduit inspect --config <path> [--database <path>]
+  conduit dashboard --config <path> [--database <path>] [--host <tailnet-address>] [--port <port>]`);
 }
 
 function errorMessage(error: unknown): string {

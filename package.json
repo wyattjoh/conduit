@@ -17,14 +17,21 @@
     "lint": "biome lint .",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "build": "bun build src/cli.ts --target bun --outfile dist/conduit",
+    "build:dashboard": "bun build src/dashboard-client.tsx --target browser --outfile dist/dashboard/dashboard.js --minify",
+    "build": "bun run build:dashboard && bun build src/cli.ts --target bun --outfile dist/conduit",
     "ci": "bun run format:check && bun run lint && bun run typecheck && bun run test && bun run build"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.2.2",
     "@cloudflare/workers-types": "4.20250303.0",
     "@types/bun": "^1.2.22",
+    "@types/react": "^19.1.1",
+    "@types/react-dom": "^19.1.1",
     "alchemy": "0.6.0",
     "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
   }
 }

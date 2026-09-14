@@ -17,11 +17,19 @@ Conduit is a portable Bun and TypeScript service for turning trusted source obse
 - `src/routing.ts` owns canonical event identity and deterministic route selection.
 - `src/github.ts` owns the injected GitHub polling contract, exact-check evaluation, and bounded source errors.
 - `src/workflows.ts` owns the provider-neutral workflow-dispatch contract, response validation, and bounded provider errors.
-- `src/application.ts` composes the domain modules and source polling seam.
+- `src/relay-contract.ts` owns the bounded relay types, public paths, and mailbox defaults shared by relay seams.
+- `src/relay-validation.ts` owns the shared UTF-8 bounds, timestamp, receipt, check, cursor, and mailbox-page validation policy.
+- `src/relay-mailbox.ts` owns durable mailbox storage, partitioned sequencing, deduplication, replay, retention, and cumulative acknowledgments.
+- `src/relay-webhook.ts` owns GitHub signature verification, bounded normalization, and the authenticated Worker request boundary.
+- `src/relay-client.ts` owns the HTTPS authenticated Conduit mailbox transport and response decoding.
+- `src/relay.ts` is the stable public relay facade over those cohesive modules.
+- `src/cloudflare-worker.ts` binds the relay mailbox to a Cloudflare Durable Object Worker without exposing secrets or request bodies.
+- `infra/cloudflare.ts` and `alchemy.run.ts` own the typed, reproducible Alchemy deployment description.
+- `src/application.ts` composes the domain modules and source polling/relay ingestion seams.
 - `src/executors.ts` contains the recording adapter, provider-neutral workflow executor, default action registry, and forge-specific executor bindings.
 - `src/cli.ts` is the operator-facing executable.
 
-The current phase supports synthetic observations, injected GitHub polling, recording actions, and injected GitHub or Forgejo workflow dispatch through one provider-neutral contract. Credentials are independently resolved only at execution time; do not add live network clients, host reconciliation, or agent authority without an explicit ticket.
+The current phase supports synthetic observations, injected GitHub polling, authenticated Cloudflare relay mailbox ingestion, recording actions, and injected GitHub or Forgejo workflow dispatch through one provider-neutral contract. Credentials are independently resolved only at execution time; do not add live network clients, host reconciliation, or agent authority without an explicit ticket. The relay stores only normalized webhook envelopes and never logs or persists signing headers, secrets, or raw bodies.
 
 ## TypeScript conventions
 

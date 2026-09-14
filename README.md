@@ -18,7 +18,7 @@ Ticket 02 additionally supports read-only GitHub branch polling through an injec
 
 Ticket 03 and ticket 04 add provider-neutral workflow-dispatch actions for GitHub and Forgejo. A dispatch action stores only its target forge, repository, workflow, ref, bounded string inputs, and named credential reference. The selected forge provider receives the matching resolved credential only during execution. Dispatch responses retain bounded run identities and classify known-unsent versus uncertain effects; uncertain attempts are reconciled through provider reads before retrying.
 
-No GitHub or Forgejo network client or credential is bundled in the portable core. Relay consumption, host reconciliation, agent execution, and dashboard serving are later phases.
+No GitHub or Forgejo network client is bundled in the portable core. The Cloudflare relay is an independently deployed Alchemy package; Conduit consumes it through an authenticated mailbox client. Host reconciliation, agent execution, and dashboard serving remain later phases.
 
 ## Configuration
 
@@ -56,6 +56,21 @@ The parser rejects duplicate identifiers, unresolved source/action/secret refere
 ## Injected forge providers
 
 `GitHubSourceProvider` is the read-only source seam. Its `poll` method receives the configured repository/ref and the last durable conditional cursor, then returns a normalized branch SHA, required-check policy, and check runs. `WorkflowProvider` is the provider-neutral mutation seam for workflow discovery, dispatch, and uncertain-dispatch reconciliation; `GitHubWorkflowProvider` and `ForgejoWorkflowProvider` are compatibility names for the same contract. Tests and deployments provide these adapters; Conduit does not access forge credentials itself. A successful check run for another SHA cannot make the watched revision green.
+
+## Cloudflare GitHub relay
+
+`src/cloudflare-worker.ts` is an Alchemy-bound Cloudflare Worker with a SQLite-backed Durable Object mailbox. The relay implementation is exposed through the small `src/relay.ts` facade: `src/relay-contract.ts` and `src/relay-validation.ts` define shared bounded policy, `src/relay-mailbox.ts` owns durable queue semantics, `src/relay-webhook.ts` owns signed Worker requests, and `src/relay-client.ts` owns HTTPS mailbox transport. `alchemy.run.ts` and `infra/cloudflare.ts` define the Worker, stable mailbox class, secret bindings, and its explicit workers.dev endpoint without contacting Cloudflare during local tests.
+
+The public relay contract is deliberately narrow:
+
+- `POST /webhooks/github` accepts only `push`, `check_run`, and `check_suite` deliveries after validating `X-Hub-Signature-256` over the raw body. Oversized, malformed, unsupported, and invalidly signed requests are rejected before storage.
+- `GET /mailbox` and `POST /mailbox/ack` require `Authorization: Bearer <mailbox-token>`. Reads and acknowledgments select a repository/ref partition (the single-partition case may omit it), use decimal cursors, and do not delete retained receipts. The Conduit mailbox client accepts HTTPS origins only.
+- `replay=true` re-reads retained receipts. Retention and mailbox capacity are bounded. Duplicate delivery IDs are idempotent, while conflicting reuse is rejected.
+- Only normalized delivery, event, repository, ref, SHA, timestamp, and bounded check fields are retained. Secrets, signatures, other headers, and raw webhook bodies never enter mailbox state or responses.
+
+`ConduitApplication.ingestRelayBatch` validates ordered receipt sequences and cursor invariants, reads a page through the injected `RelayMailboxClient`, writes each receipt through the existing durable local ledger, and acknowledges only the last receipt after all writes succeed. Relay receipts remain `not-green`; exact required-check promotion stays with the existing GitHub polling seam.
+
+Local tests use `InMemoryRelayStorage` and an injected `RelayTransport`; no Cloudflare, GitHub, or live credentials are needed. A deployment operator supplies `CONDUIT_GITHUB_WEBHOOK_SECRET` and `CONDUIT_MAILBOX_TOKEN` only to the Alchemy deployment environment.
 
 ## Operator CLI
 

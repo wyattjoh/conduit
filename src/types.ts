@@ -23,7 +23,7 @@ export type SourceProvider = "synthetic" | "github";
 /**
  * Observation mechanisms a source may expose to the runtime.
  */
-export type ObservationMode = "synthetic" | "poll";
+export type ObservationMode = "synthetic" | "poll" | "webhook";
 
 /**
  * Lifecycle state reported for a GitHub check run.

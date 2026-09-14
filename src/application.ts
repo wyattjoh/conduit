@@ -33,15 +33,24 @@ import type {
   WorkflowProvider,
 } from "./types.ts";
 import { DefaultActionExecutor } from "./executors.ts";
+import { isValidIsoTimestamp as isValidDateString } from "./time.ts";
+import {
+  parseRelayMailboxBatch,
+  relayReceiptToSourceReceipt,
+  RelayClientError,
+} from "./relay.ts";
+import type {
+  RelayMailboxBatch,
+  RelayMailboxClient,
+  RelayMailboxReadRequest,
+  RelayReceipt,
+} from "./relay.ts";
 
 const DEFAULT_LEASE_DURATION_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_MAX_OUTCOME_BYTES = 4_096;
 const MAX_RECEIPT_PAYLOAD_BYTES = 32_768;
-const ISO_8601_TIMESTAMP =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
-
 /**
  * Runtime dependencies and durable-store settings for a Conduit application.
  */
@@ -210,6 +219,34 @@ export class SourcePollValidationError extends Error {
 }
 
 /**
+ * One relay receipt and the durable local ingestion result it produced.
+ */
+export interface RelayReceiptIngestion {
+  /** Receipt read from the authenticated relay mailbox. */
+  readonly receipt: RelayReceipt;
+  /** Existing Conduit ledger insertion and deduplication details. */
+  readonly ingestion: IngestionResult;
+}
+
+/**
+ * Result of one ordered relay batch ingestion cycle.
+ */
+export interface RelayBatchIngestionResult {
+  /** Configured GitHub source receiving the relay receipts. */
+  readonly sourceId: string;
+  /** Cursor supplied to the mailbox read. */
+  readonly cursor: string;
+  /** Cursor returned by the mailbox after this page. */
+  readonly nextCursor: string;
+  /** Whether the mailbox has another page after this one. */
+  readonly hasMore: boolean;
+  /** Whether the page was acknowledged after all local writes completed. */
+  readonly acknowledged: boolean;
+  /** Durable local result for every receipt in this page. */
+  readonly receipts: readonly RelayReceiptIngestion[];
+}
+
+/**
  * Portable Conduit application coordinating configuration, routing, and durable execution.
  */
 export class ConduitApplication {
@@ -303,18 +340,82 @@ export class ConduitApplication {
    * @throws ReceiptValidationError when the receipt does not match its configured source.
    */
   ingestReceipt(receipt: SourceReceipt): IngestionResult {
-    this.validateReceipt(receipt, "synthetic");
-    const receivedAt = this.currentTime();
-    const eventAndPlans =
-      receipt.state === "green"
-        ? planReceipt(this.config, receipt, receivedAt)
-        : undefined;
-    return this.ledger.recordReceiptAndPlans(
-      receipt,
-      eventAndPlans?.event,
-      eventAndPlans?.plans ?? [],
-      receivedAt,
-    );
+    return this.ingestConfiguredReceipt(receipt, "synthetic");
+  }
+
+  /**
+   * Persist one normalized Cloudflare relay receipt through the durable local receipt seam.
+   *
+   * Relay receipts are deliberately `not-green`; the existing exact-check polling path remains
+   * responsible for promoting a revision to a green canonical event.
+   *
+   * @param receipt Normalized GitHub receipt read from the relay mailbox.
+   * @returns Receipt, canonical-event, and action-plan insertion details.
+   * @throws ReceiptValidationError when the receipt does not match its configured source.
+   */
+  ingestRelayReceipt(receipt: SourceReceipt): IngestionResult {
+    return this.ingestConfiguredReceipt(receipt, "webhook");
+  }
+
+  /**
+   * Read one authenticated relay page, durably ingest every receipt, then acknowledge the page.
+   *
+   * If local source validation or persistence fails, acknowledgment is not attempted. Replaying a
+   * previously acknowledged page is safe because the existing ledger receipt boundary is
+   * idempotent.
+   *
+   * @param sourceId Configured GitHub source receiving the relay observations.
+   * @param client Authenticated ordered-mailbox client.
+   * @param request Cursor, page-size, and replay options; the configured source selects the partition.
+   * @returns Per-receipt durable results and acknowledgment state.
+   */
+  async ingestRelayBatch(
+    sourceId: string,
+    client: RelayMailboxClient,
+    request: RelayMailboxReadRequest = {
+      partition: undefined,
+      cursor: undefined,
+      limit: undefined,
+      replay: false,
+    },
+  ): Promise<RelayBatchIngestionResult> {
+    const source = this.validateRelaySource(sourceId);
+    const partition = {
+      repository: source.repository,
+      ref: source.ref,
+    };
+    const rawBatch = await client.readBatch({ ...request, partition });
+    let batch: RelayMailboxBatch;
+    try {
+      batch = parseRelayMailboxBatch(rawBatch, request.cursor ?? "0");
+    } catch {
+      throw new RelayClientError("invalid-response");
+    }
+    const receipts: RelayReceiptIngestion[] = [];
+    for (const relayReceipt of batch.receipts) {
+      const ingestion = this.ingestRelayReceipt(
+        relayReceiptToSourceReceipt(relayReceipt, sourceId),
+      );
+      receipts.push({ receipt: relayReceipt, ingestion });
+    }
+
+    let acknowledged = false;
+    const lastReceipt = batch.receipts[batch.receipts.length - 1];
+    if (lastReceipt !== undefined) {
+      await client.acknowledge({
+        partition,
+        cursor: String(lastReceipt.sequence),
+      });
+      acknowledged = true;
+    }
+    return {
+      sourceId,
+      cursor: batch.cursor,
+      nextCursor: batch.nextCursor,
+      hasMore: batch.hasMore,
+      acknowledged,
+      receipts,
+    };
   }
 
   /**
@@ -800,6 +901,49 @@ export class ConduitApplication {
     };
   }
 
+  private validateRelaySource(sourceId: string): SourceConfig {
+    const source = this.config.sources.find(
+      (candidate) => candidate.id === sourceId,
+    );
+    const issues: string[] = [];
+    if (source === undefined) {
+      issues.push(`sourceId references unknown source '${sourceId}'`);
+    } else {
+      if (source.provider !== "github") {
+        issues.push(
+          `source '${source.id}' is not configured with the GitHub provider`,
+        );
+      }
+      if (!source.observationModes.includes("webhook")) {
+        issues.push(
+          `source '${source.id}' does not allow webhook observations`,
+        );
+      }
+    }
+    if (issues.length > 0 || source === undefined) {
+      throw new ReceiptValidationError(issues);
+    }
+    return source;
+  }
+
+  private ingestConfiguredReceipt(
+    receipt: SourceReceipt,
+    observationMode: ObservationMode,
+  ): IngestionResult {
+    this.validateReceipt(receipt, observationMode);
+    const receivedAt = this.currentTime();
+    const eventAndPlans =
+      receipt.state === "green"
+        ? planReceipt(this.config, receipt, receivedAt)
+        : undefined;
+    return this.ledger.recordReceiptAndPlans(
+      receipt,
+      eventAndPlans?.event,
+      eventAndPlans?.plans ?? [],
+      receivedAt,
+    );
+  }
+
   private validateReceipt(
     receipt: SourceReceipt,
     observationMode: ObservationMode,
@@ -1031,56 +1175,6 @@ function matchingCursor(
 
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
-}
-
-function isValidDateString(value: unknown): value is string {
-  if (typeof value !== "string") {
-    return false;
-  }
-  const match = ISO_8601_TIMESTAMP.exec(value);
-  if (match === null) {
-    return false;
-  }
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > daysInMonth(year, month) ||
-    hour > 23 ||
-    minute > 59 ||
-    second > 59
-  ) {
-    return false;
-  }
-
-  const zone = match[7];
-  if (zone === undefined) {
-    return false;
-  }
-  if (zone !== "Z") {
-    const offsetHours = Number(zone.slice(1, 3));
-    const offsetMinutes = Number(zone.slice(4, 6));
-    if (offsetHours > 23 || offsetMinutes > 59) {
-      return false;
-    }
-  }
-
-  return !Number.isNaN(Date.parse(value));
-}
-
-function daysInMonth(year: number, month: number): number {
-  if (month === 2) {
-    const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-    return leapYear ? 29 : 28;
-  }
-  return [4, 6, 9, 11].includes(month) ? 30 : 31;
 }
 
 function byteLength(value: string): number {

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://conduit.dev/schemas/conduit-config.v1.schema.json",
   "title": "Conduit configuration v1",
-  "$comment": "JSON Schema maxLength and propertyNames checks are structural Unicode code-point checks, not UTF-8 byte limits. parseConfig is authoritative for UTF-8 byte limits on workflow repository/workflow/ref values, input keys and values, and aggregate serialized inputs; schema-valid data may still fail runtime validation.",
+  "$comment": "JSON Schema maxLength and propertyNames checks are structural Unicode code-point checks, not UTF-8 byte limits. parseConfig is authoritative for UTF-8 byte limits on workflow repository/workflow/ref values, input keys and values, and aggregate serialized inputs; schema-valid data may still fail runtime validation. parseConfig also rejects duplicate GitHub source repository/ref partition identities.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "secrets", "sources", "routes", "actions"],
@@ -34,7 +34,7 @@
           "observationModes": {
             "type": "array",
             "minItems": 1,
-            "items": { "enum": ["synthetic", "poll"] }
+            "items": { "enum": ["synthetic", "poll", "webhook"] }
           },
           "pollIntervalMs": {
             "type": "integer",
@@ -64,7 +64,12 @@
               "properties": {
                 "observationModes": {
                   "contains": { "const": "synthetic" },
-                  "not": { "contains": { "const": "poll" } }
+                  "not": {
+                    "anyOf": [
+                      { "contains": { "const": "poll" } },
+                      { "contains": { "const": "webhook" } }
+                    ]
+                  }
                 },
                 "pollIntervalMs": false
               }

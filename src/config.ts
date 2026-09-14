@@ -31,7 +31,11 @@ const MAX_WORKFLOW_INPUTS_BYTES = 8_192;
 const MAX_WORKFLOW_FIELD_BYTES = 512;
 const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic", "github"]);
 const WORKFLOW_PROVIDERS = new Set<WorkflowProviderName>(["github", "forgejo"]);
-const OBSERVATION_MODES = new Set<ObservationMode>(["synthetic", "poll"]);
+const OBSERVATION_MODES = new Set<ObservationMode>([
+  "synthetic",
+  "poll",
+  "webhook",
+]);
 const EVENT_STATES = new Set<EventState>(["green", "not-green"]);
 const SECRET_VALUE_KEYS = new Set([
   "value",
@@ -303,6 +307,11 @@ function parseSources(value: unknown, issues: string[]): SourceConfig[] {
             `${path}.observationModes cannot include 'poll' for a synthetic source`,
           );
         }
+        if (observationModes.includes("webhook")) {
+          issues.push(
+            `${path}.observationModes cannot include 'webhook' for a synthetic source`,
+          );
+        }
         if (pollIntervalMs !== undefined) {
           issues.push(
             `${path}.pollIntervalMs is only supported for GitHub sources`,
@@ -339,6 +348,14 @@ function parseSources(value: unknown, issues: string[]): SourceConfig[] {
   assertUnique(
     sources.map((source) => source.id),
     "source id",
+    "sources",
+    issues,
+  );
+  assertUnique(
+    sources
+      .filter((source) => source.provider === "github")
+      .map((source) => JSON.stringify([source.repository, source.ref])),
+    "GitHub source repository/ref",
     "sources",
     issues,
   );

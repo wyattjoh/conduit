@@ -2,15 +2,15 @@
 
 ## Source
 
-A **source** is a configured origin of observations. It identifies the provider, repository, and watched ref that define the scope of what Conduit may learn. GitHub sources may enable the injected `poll` observation mode and default to a five-minute polling interval.
+A **source** is a configured origin of observations. It identifies the provider, repository, and watched ref that define the scope of what Conduit may learn. GitHub sources may enable the injected `poll` observation mode and the authenticated `webhook` observation mode; polling defaults to a five-minute interval.
 
 ## Observation
 
-An **observation** is a provider-specific statement about a revision. It may arrive through a webhook, a scheduled poll, or a synthetic input. A GitHub poll includes the branch head, the repository's required-check names, and check runs whose SHA is evaluated exactly.
+An **observation** is a provider-specific statement about a revision. It may arrive through the Cloudflare relay webhook mailbox, a scheduled poll, or a synthetic input. The relay retains the GitHub delivery ID and bounded repository/ref/SHA/check envelope data, while a GitHub poll includes the repository's required-check names and check runs whose SHA is evaluated exactly.
 
 ## Receipt
 
-A **receipt** is the durable record of one observation delivery. Receipt identity belongs to the delivery mechanism and remains distinct from the revision identity. Poll receipts and source cursors are committed together with any resulting canonical event and action plans.
+A **receipt** is the durable record of one observation delivery. Receipt identity belongs to the delivery mechanism and remains distinct from the revision identity. Cloudflare relay receipts use an ordered mailbox cursor and retain no raw body or sensitive header; Conduit persists them through the same local receipt seam as poll observations. Poll receipts and source cursors are committed together with any resulting canonical event and action plans.
 
 ## Source cursor
 
@@ -39,3 +39,5 @@ An **attempt** is one leased execution of an action plan. The SQLite ledger also
 ## Outcome
 
 An **outcome** is the bounded evidence returned by an action executor. It explains whether the action succeeded, failed, or became blocked, and may include a provider run identity without including credentials. Workflow dispatch credentials are resolved only at execution time by the selected forge-scoped resolver.
+
+A **relay mailbox** is the Cloudflare Durable Object queue between GitHub webhook delivery and Conduit. The public `src/relay.ts` facade separates shared relay contracts/validation, mailbox storage, signed Worker request handling, and HTTPS client transport. Signed webhook requests are normalized into bounded receipts, partitioned by repository/ref, ordered by a monotonic per-partition cursor, retained for an explicit period, and cumulatively acknowledged only after Conduit has committed the corresponding local receipts. Mailbox pages must preserve ordered sequences and may advance only to the last receipt actually returned; an empty page keeps its supplied cursor. `replay=true` reads retained receipts without changing acknowledgment state.

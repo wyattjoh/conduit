@@ -142,6 +142,52 @@ bun run src/cli.ts inspect --config examples/bootstrap.config.json --database .c
 
 The inspect projection shows secret references by name and never resolves or prints secret values. Action snapshots expose route IDs, attempt history, bounded correlation identifiers, external run IDs, and the latest external-effect classification (`not-sent`, `sent`, or `unknown`) without retaining credentials. Read-only inspection does not claim the writer-process lease. Source cursor snapshots expose only presence flags for opaque conditional values, never their contents. Receipt snapshots identify whether an observation arrived through `poll`, `webhook`, or `synthetic`. Receipt `observedAt` values must use the ISO-8601 date-time form `YYYY-MM-DDTHH:mm:ss[.fraction](Z|+/-HH:MM)`; timezone offsets such as `+05:30` are accepted.
 
+## NixOS packaging and operation
+
+The repository exports a reusable Nix package and NixOS module through `flake.nix`. The
+module keeps the portable JSON contract authoritative while providing typed options for
+`services.conduit.secrets`, `sources`, `routes`, and `actions`. The flake package pins the
+small React runtime dependency set by integrity hash so the packaged dashboard is built
+without a mutable dependency install:
+
+```nix
+services.conduit = {
+  enable = true;
+  secrets.github.encryptedFile = "/etc/credstore.encrypted/conduit-github";
+  sources.devenv-agents = {
+    provider = "github";
+    repository = "wyattjoh/devenv-agents";
+    ref = "refs/heads/main";
+    observationModes = [ "poll" ];
+    secretRef = "github";
+  };
+  githubProviderModule = ./github-provider.mjs;
+  dashboard.enable = true;
+  dashboard.host = "127.0.0.1";
+};
+```
+
+Nix renders only versioned configuration data and named secret references to
+`/etc/conduit/config.json`; the portable `conduit validate` preflight remains the
+source of truth for application cross-reference and routing validation. Secret values
+are loaded at execution time through `LoadCredentialEncrypted` from the host's systemd
+credential store. The service owns
+`/var/lib/conduit/conduit.sqlite`, validates the generated document before every cycle,
+uses Conduit's single-process SQLite lease, and runs a persistent five-minute recovery
+timer. `conduit-poll-now` starts a distinct, ordered credentialed oneshot service that
+invokes `conduit poll --force-all` for every pollable source, then runs pending actions
+through the normal durable executor without changing the timer.
+
+The dashboard is disabled unless explicitly enabled and defaults to loopback. A tailnet
+exposure must bind an explicit Tailscale address/name and adds a firewall allowance only
+on the declared Tailscale interface; no public listener is created. The module does not
+modify Forgejo runner services, runner paths, user managers, Podman sockets, or host
+credentials. Evaluate the composed module locally with:
+
+```sh
+nix eval --impure --expr 'let nixpkgs = builtins.getFlake "nixpkgs"; pkgs = import nixpkgs.outPath {}; in import ./nix/tests/module-evaluation.nix { inherit pkgs nixpkgs; }'
+```
+
 ## Development
 
 ```sh

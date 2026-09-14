@@ -51,6 +51,10 @@ export {
   WorkflowDispatchExecutor,
 } from "./executors.ts";
 export {
+  FileSecretResolver,
+  secretResolverFromEnvironment,
+} from "./secrets.ts";
+export {
   EventLedger,
   LeaseLostError,
   sourceCursorSnapshot,

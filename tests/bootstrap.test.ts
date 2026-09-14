@@ -710,6 +710,64 @@ describe("github polling", () => {
     application.close();
   });
 
+  test("force-polls every configured source without reusing due cursors", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const requests: GitHubPollRequest[] = [];
+    let responseNumber = 0;
+    const provider: GitHubSourceProvider = {
+      async poll(request) {
+        requests.push(request);
+        responseNumber += 1;
+        return makeGitHubPollResponse(`sha${responseNumber}`);
+      },
+    };
+    const application = new ConduitApplication(
+      makeGitHubConfig({
+        sources: [
+          {
+            id: "github-upstream",
+            provider: "github",
+            repository: "example/devenv-agents",
+            ref: "refs/heads/main",
+            observationModes: ["poll"],
+            pollIntervalMs: 300_000,
+            secretRef: "github-token",
+          },
+          {
+            id: "github-secondary",
+            provider: "github",
+            repository: "example/secondary",
+            ref: "refs/heads/main",
+            observationModes: ["poll"],
+            pollIntervalMs: 300_000,
+            secretRef: "github-token",
+          },
+        ],
+      }),
+      makeOptions(
+        databasePath,
+        new RecordingActionExecutor(),
+        () => new Date("2026-09-13T12:01:00.000Z"),
+        1_000,
+        provider,
+      ),
+    );
+
+    await application.pollDueSources();
+    const due = await application.pollDueSources();
+    const forced = await application.pollAllGitHubSources();
+
+    expect(due).toHaveLength(0);
+    expect(forced).toHaveLength(2);
+    expect(requests).toHaveLength(4);
+    expect(requests[0]?.cursor).toBeUndefined();
+    expect(requests[1]?.cursor).toBeUndefined();
+    expect(requests[2]?.cursor).toBeUndefined();
+    expect(requests[3]?.cursor).toBeUndefined();
+
+    application.close();
+  });
+
   test("starts and stops a recurring polling timer at the configured interval", async () => {
     const databasePath = await makeTemporaryDatabase();
     const provider: GitHubSourceProvider = {
@@ -839,9 +897,13 @@ describe("github polling", () => {
         ],
       }),
     );
+    const requests: GitHubPollRequest[] = [];
     const provider: GitHubSourceProvider = {
-      async poll() {
-        return makeGitHubPollResponse("def456");
+      async poll(request) {
+        requests.push(request);
+        return makeGitHubPollResponse(
+          requests.length === 1 ? "def456" : "ghi789",
+        );
       },
     };
 
@@ -863,6 +925,23 @@ describe("github polling", () => {
         forgejoSecretResolver: undefined,
       },
     );
+    const forceExitCode = await runCli(
+      [
+        "poll",
+        "--config",
+        configPath,
+        "--database",
+        databasePath,
+        "--force-all",
+      ],
+      {
+        githubProvider: provider,
+        githubWorkflowProvider: undefined,
+        forgejoWorkflowProvider: undefined,
+        secretResolver: undefined,
+        forgejoSecretResolver: undefined,
+      },
+    );
     const application = new ConduitApplication(
       makeGitHubConfig(),
       makeOptions(
@@ -873,7 +952,10 @@ describe("github polling", () => {
     );
 
     expect(exitCode).toBe(0);
-    expect(application.inspect().events).toHaveLength(1);
+    expect(forceExitCode).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.cursor).toBeUndefined();
+    expect(application.inspect().events).toHaveLength(2);
     application.close();
   });
 

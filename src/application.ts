@@ -464,6 +464,38 @@ export class ConduitApplication {
     return this.pollGitHubSourceWithOptions(sourceId, false);
   }
 
+  /**
+   * Force an immediate poll of every configured GitHub source that allows polling.
+   *
+   * Unlike {@link pollDueSources}, this operation deliberately ignores each source's
+   * persisted poll interval and omits the conditional cursor from provider requests. Results
+   * and pending actions still use the same durable receipt, ledger, and executor seams as a
+   * scheduled cycle.
+   *
+   * @returns Results for every configured pollable GitHub source.
+   */
+  async pollAllGitHubSources(): Promise<readonly SourcePollResult[]> {
+    if (this.pollInProgress) {
+      return [];
+    }
+    this.pollInProgress = true;
+    try {
+      const results: SourcePollResult[] = [];
+      for (const source of this.config.sources) {
+        if (
+          source.provider !== "github" ||
+          !source.observationModes.includes("poll")
+        ) {
+          continue;
+        }
+        results.push(await this.pollGitHubSourceWithOptions(source.id, true));
+      }
+      return results;
+    } finally {
+      this.pollInProgress = false;
+    }
+  }
+
   private async pollGitHubSourceWithOptions(
     sourceId: string,
     force: boolean,

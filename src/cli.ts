@@ -10,6 +10,8 @@ import {
   loadConfig,
   parseSourceReceipt,
   serveDashboard,
+  FileSecretResolver,
+  secretResolverFromEnvironment,
   type DashboardServer,
   type ForgejoWorkflowProvider,
   type GitHubSourceProvider,
@@ -173,6 +175,13 @@ async function loadCliDependencies(
         "SecretResolver",
       );
     }
+    const credentialsDirectory = flag(argv, "--credentials-directory");
+    if (secretResolver === undefined) {
+      secretResolver =
+        credentialsDirectory === undefined
+          ? secretResolverFromEnvironment()
+          : new FileSecretResolver(credentialsDirectory);
+    }
     const forgejoResolverModulePath = flag(
       argv,
       "--forgejo-secret-resolver-module",
@@ -183,6 +192,12 @@ async function loadCliDependencies(
         "forgejoSecretResolver",
         "Forgejo SecretResolver",
       );
+    }
+    if (forgejoSecretResolver === undefined) {
+      forgejoSecretResolver =
+        credentialsDirectory === undefined
+          ? secretResolverFromEnvironment()
+          : new FileSecretResolver(credentialsDirectory);
     }
   }
 
@@ -333,6 +348,13 @@ async function runPoll(
   const config = loadConfig(requiredFlag(argv, "--config"));
   const databasePath = flag(argv, "--database") ?? ".conduit.sqlite";
   const sourceId = flag(argv, "--source");
+  const forceAll = hasFlag(argv, "--force-all");
+  if (forceAll && sourceId !== undefined) {
+    throw new Error("--force-all cannot be combined with --source");
+  }
+  if (forceAll && hasFlag(argv, "--watch")) {
+    throw new Error("--force-all cannot be combined with --watch");
+  }
   if (dependencies.githubProvider === undefined) {
     throw new Error(
       "poll requires an injected GitHubSourceProvider; use --provider-module when running the executable",
@@ -355,8 +377,9 @@ async function runPoll(
       }
       return 0;
     }
-    const result =
-      sourceId === undefined
+    const result = forceAll
+      ? { polls: await application.pollAllGitHubSources() }
+      : sourceId === undefined
         ? { polls: await application.pollDueSources() }
         : { poll: await application.pollGitHubSource(sourceId) };
     console.log(JSON.stringify(result, null, 2));
@@ -502,9 +525,9 @@ function readJsonFile(path: string): unknown {
 function printUsage(): void {
   console.error(`Usage:
   conduit validate --config <path>
-  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>]
-  conduit poll --config <path> [--source <id>] [--database <path>] [--provider-module <path>] [--watch]
-  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>]
+  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>] [--credentials-directory <path>]
+  conduit poll --config <path> [--source <id>] [--database <path>] [--provider-module <path>] [--watch] [--force-all]
+  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>] [--credentials-directory <path>]
   conduit inspect --config <path> [--database <path>]
   conduit dashboard --config <path> [--database <path>] [--host <tailnet-address>] [--port <port>]`);
 }

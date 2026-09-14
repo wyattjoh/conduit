@@ -2,6 +2,7 @@ export {
   ConfigValidationError,
   DEFAULT_POLL_INTERVAL_MS,
   configToJson,
+  isSafeGitBranch,
   loadConfig,
   parseConfig,
 } from "./config.ts";
@@ -51,6 +52,17 @@ export {
   WorkflowDispatchExecutor,
 } from "./executors.ts";
 export {
+  HostReconciliationExecutor,
+  RepositoryRevisionValidationError,
+  defaultReconciliationFileSystem,
+  defaultReconciliationProcessRunner,
+  parseRepositoryRevisionResponse,
+} from "./reconciliation.ts";
+export type {
+  HostReconciliationDependencies,
+  HostReconciliationExecutorOptions,
+} from "./reconciliation.ts";
+export {
   FileSecretResolver,
   secretResolverFromEnvironment,
 } from "./secrets.ts";
@@ -92,6 +104,8 @@ export type {
   DashboardEventPredicate,
   DashboardEventSnapshot,
   DashboardHandlerOptions,
+  DashboardHostReconciliationActionConfig,
+  DashboardHostTargetConfig,
   DashboardLifecycleLogRecord,
   DashboardLifecycleLogger,
   DashboardOutcome,
@@ -138,6 +152,9 @@ export type {
   EventState,
   ForgejoWorkflowDispatchActionConfig,
   ForgejoWorkflowDispatchRequest,
+  HostReconciliationActionConfig,
+  HostReconciliationStage,
+  HostTargetConfig,
   ForgejoWorkflowDispatchResponse,
   ForgejoWorkflowLookupRequest,
   ForgejoWorkflowLookupResponse,
@@ -167,8 +184,21 @@ export type {
   PlannedAction,
   PollingHandle,
   PollTimer,
+  ProcessInvocation,
+  ProcessResult,
+  ProcessRunner,
   ReceiptSnapshot,
   RecordingInvocation,
+  ProjectOperation,
+  ProjectOperationInspection,
+  ProjectOperationRequest,
+  ProjectOperationResult,
+  ProjectSessionRestartRequest,
+  ProjectSessionRestarter,
+  ReconciliationFileSystem,
+  RepositoryRevisionProvider,
+  RepositoryRevisionRequest,
+  RepositoryRevisionResponse,
   RouteConfig,
   SecretConfig,
   SourceConfig,

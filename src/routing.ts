@@ -4,6 +4,7 @@ import type {
   CanonicalEvent,
   ConduitConfig,
   EventPredicate,
+  JsonObject,
   PlannedAction,
   SourceReceipt,
 } from "./types.ts";
@@ -90,7 +91,9 @@ export function planReceipt(
       routeIds,
       ...(action.kind === "workflow-dispatch"
         ? { workflowInputs: action.inputs }
-        : {}),
+        : action.kind === "host-reconciliation"
+          ? hostTargetInput(config, action.targetId)
+          : {}),
     },
   }));
 
@@ -154,6 +157,33 @@ function routedActions(
   }
 
   return [...selected.values()];
+}
+
+function hostTargetInput(config: ConduitConfig, targetId: string): JsonObject {
+  const target = config.targets.find((candidate) => candidate.id === targetId);
+  if (target === undefined) {
+    throw new Error(
+      `Host target '${targetId}' was not found while planning an action`,
+    );
+  }
+  return {
+    targetId,
+    target: {
+      id: target.id,
+      provider: target.provider,
+      repository: target.repository,
+      checkoutPath: target.checkoutPath,
+      defaultBranch: target.defaultBranch,
+      remote: target.remote,
+      warmupOperation: target.warmupOperation,
+      ...(target.herdrSession === undefined
+        ? {}
+        : { herdrSession: target.herdrSession }),
+      ...(target.secretRef === undefined
+        ? {}
+        : { secretRef: target.secretRef }),
+    },
+  };
 }
 
 function matchesPredicate(

@@ -66,6 +66,51 @@ let
     dashboard.tailnet.enable = true;
   });
   validWorkflow = evaluate (workflowService { });
+  hostActionService = base // {
+    targets.consumer = {
+      provider = "github";
+      repository = "example/consumer";
+      checkoutPath = "/srv/consumer";
+      warmupOperation = "project-update";
+    };
+    actions.reconcile = {
+      kind = "host-reconciliation";
+      targetId = "consumer";
+    };
+    githubRevisionProviderModule = providerModule;
+    projectOperationModule = providerModule;
+  };
+  invalidHostSessionRestarter = evaluate (base // {
+    targets.consumer = {
+      provider = "github";
+      repository = "example/consumer";
+      checkoutPath = "/srv/consumer";
+      warmupOperation = "project-update";
+      herdrSession = "consumer";
+    };
+    actions.reconcile = {
+      kind = "host-reconciliation";
+      targetId = "consumer";
+    };
+    githubRevisionProviderModule = providerModule;
+    projectOperationModule = providerModule;
+  });
+  invalidHostSecretRef = evaluate (base // {
+    secrets.github = { };
+    targets.consumer = {
+      provider = "github";
+      repository = "example/consumer";
+      checkoutPath = "/srv/consumer";
+      warmupOperation = "project-update";
+      secretRef = "missing";
+    };
+    actions.reconcile = {
+      kind = "host-reconciliation";
+      targetId = "consumer";
+    };
+    githubRevisionProviderModule = providerModule;
+    projectOperationModule = providerModule;
+  });
   invalidWorkflowActions = [
     (workflowService { provider = null; })
     (workflowService { provider = "invalid"; })
@@ -89,5 +134,7 @@ assert nixpkgs.lib.hasInfix "conduit validate" invalidRoute.value.serviceConfig.
 assert !invalidDashboard.success;
 assert !invalidTailnet.success;
 assert validWorkflow.success;
+assert !invalidHostSessionRestarter.success;
+assert !invalidHostSecretRef.success;
 assert builtins.all (service: !(evaluate service).success) invalidWorkflowActions;
 true

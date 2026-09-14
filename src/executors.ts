@@ -5,6 +5,8 @@ import {
   parseWorkflowReconciliationResponse,
 } from "./workflows.ts";
 
+import { HostReconciliationExecutor } from "./reconciliation.ts";
+import type { HostReconciliationExecutorOptions } from "./reconciliation.ts";
 import type {
   ActionExecutionRequest,
   ActionExecutionResult,
@@ -347,6 +349,7 @@ export class DefaultActionExecutor implements ActionExecutor {
     WorkflowProviderName,
     WorkflowDispatchExecutor
   >();
+  private readonly reconciliation: HostReconciliationExecutor | undefined;
 
   /**
    * Create the default executor registry.
@@ -358,12 +361,16 @@ export class DefaultActionExecutor implements ActionExecutor {
    * @param githubSecretResolver GitHub or compatibility runtime secret resolver.
    * @param forgejoProvider Forgejo workflow provider, or undefined when unavailable.
    * @param forgejoSecretResolver Forgejo runtime secret resolver, or undefined when unavailable.
+   * @param hostReconciliationOptions Host-reconciliation dependencies, or undefined when unavailable.
    */
   constructor(
     githubProvider: WorkflowProvider | undefined,
     githubSecretResolver: SecretResolver | undefined,
     forgejoProvider: WorkflowProvider | undefined = undefined,
     forgejoSecretResolver: SecretResolver | undefined = undefined,
+    hostReconciliationOptions:
+      | HostReconciliationExecutorOptions
+      | undefined = undefined,
   ) {
     if (githubProvider !== undefined && githubSecretResolver !== undefined) {
       this.workflows.set(
@@ -383,6 +390,10 @@ export class DefaultActionExecutor implements ActionExecutor {
         ),
       );
     }
+    this.reconciliation =
+      hostReconciliationOptions === undefined
+        ? undefined
+        : new HostReconciliationExecutor(hostReconciliationOptions);
   }
 
   /**
@@ -394,6 +405,17 @@ export class DefaultActionExecutor implements ActionExecutor {
   execute(request: ActionExecutionRequest): Promise<ActionExecutionResult> {
     if (request.action.kind === "record") {
       return this.recording.execute(request);
+    }
+    if (request.action.kind === "host-reconciliation") {
+      return this.reconciliation === undefined
+        ? Promise.resolve(
+            failedResult(
+              "Host reconciliation dependencies are not configured",
+              "not-sent",
+              { reason: "host-reconciliation-unavailable" },
+            ),
+          )
+        : this.reconciliation.execute(request);
     }
     const workflow = this.workflows.get(request.action.provider);
     if (workflow === undefined) {

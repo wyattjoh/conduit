@@ -581,7 +581,11 @@ export class EventLedger {
       const attempts = numberColumn(row, "attempts");
       const isSuccess = result.status === "succeeded";
       const isBlocked = result.status === "blocked";
-      const canRetry = result.status === "failed" && attempts < maxAttempts;
+      const canRetry =
+        result.status === "failed" &&
+        (result.externalEffect !== "sent" ||
+          claim.action.kind === "host-reconciliation") &&
+        attempts < maxAttempts;
 
       if (isSuccess) {
         runStatus = "succeeded";

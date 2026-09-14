@@ -22,10 +22,18 @@ let
             observationModes = [ "poll" "webhook" ];
             secretRef = "github";
           };
+          targets.consumer = {
+            provider = "github";
+            repository = "example/consumer";
+            checkoutPath = "/srv/consumer";
+            defaultBranch = "main";
+            warmupOperation = "project-update";
+            herdrSession = "consumer";
+          };
           routes.update = {
             sourceId = "upstream";
             predicate.state = "green";
-            actionIds = [ "github-update" "forgejo-update" ];
+            actionIds = [ "github-update" "forgejo-update" "reconcile-consumer" ];
           };
           actions = {
             github-update = {
@@ -45,8 +53,15 @@ let
               ref = "main";
               secretRef = "forgejo";
             };
+            reconcile-consumer = {
+              kind = "host-reconciliation";
+              targetId = "consumer";
+            };
           };
           githubProviderModule = providerModule;
+          githubRevisionProviderModule = providerModule;
+          projectOperationModule = providerModule;
+          sessionRestarterModule = providerModule;
           githubWorkflowProviderModule = providerModule;
           forgejoWorkflowProviderModule = providerModule;
           dashboard = {
@@ -89,9 +104,22 @@ assert generated.sources == [
     secretRef = "github";
   }
 ];
-assert builtins.length generated.actions == 2;
+assert generated.targets == [
+  {
+    id = "consumer";
+    provider = "github";
+    repository = "example/consumer";
+    checkoutPath = "/srv/consumer";
+    defaultBranch = "main";
+    remote = "origin";
+    warmupOperation = "project-update";
+    herdrSession = "consumer";
+  }
+];
+assert builtins.length generated.actions == 3;
 assert (actionById "github-update").provider == "github";
 assert (actionById "forgejo-update").provider == "forgejo";
+assert (actionById "reconcile-consumer").targetId == "consumer";
 assert (actionById "github-update").inputs.upstreamRevision == "\${event.sha}";
 assert !(lib.hasInfix "credstore.encrypted" config.environment.etc."conduit/config.json".text);
 assert builtins.elem "github:/etc/credstore.encrypted/github" conduit.serviceConfig.LoadCredentialEncrypted;
@@ -99,12 +127,17 @@ assert builtins.elem "forgejo:/etc/credstore.encrypted/conduit-forgejo" conduit.
 assert immediate.serviceConfig.LoadCredentialEncrypted == conduit.serviceConfig.LoadCredentialEncrypted;
 assert lib.hasInfix "--force-all" (toString immediate.serviceConfig.ExecStart);
 assert lib.hasInfix "conduit run" (toString immediate.serviceConfig.ExecStartPost);
+assert lib.hasInfix "--session-restarter-module" (builtins.readFile (toString conduit.serviceConfig.ExecStart));
+assert lib.hasInfix "--ssh-executable" (builtins.readFile (toString conduit.serviceConfig.ExecStart));
+assert lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.openssh}/bin/ssh") (builtins.readFile (toString conduit.serviceConfig.ExecStart));
 assert !(lib.hasInfix "super-secret" config.environment.etc."conduit/config.json".text);
 assert conduit.serviceConfig.User == "conduit";
 assert conduit.serviceConfig.StateDirectory == "conduit";
 assert conduit.serviceConfig.ProtectSystem == "strict";
 assert conduit.serviceConfig.NoNewPrivileges;
 assert conduit.serviceConfig.PrivateDevices;
+assert builtins.elem "/srv/consumer" conduit.serviceConfig.ReadWritePaths;
+assert conduit.serviceConfig.ProtectHome == "read-only";
 assert !(conduit.serviceConfig ? Restart);
 assert dashboard.serviceConfig.Restart == "on-failure";
 assert timer.timerConfig.Persistent;

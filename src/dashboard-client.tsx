@@ -432,8 +432,7 @@ function ConfigurationSection({
           <dd>{config.actions.length}</dd>
           <dt>Targets / templates</dt>
           <dd>
-            {config.targets.length} / {config.templates.length} (not configured
-            in this phase)
+            {config.targets.length} / {config.templates.length}
           </dd>
         </dl>
       </div>
@@ -501,9 +500,9 @@ function ConfigurationSection({
                   <td>{action.secretRef ?? "None"}</td>
                   <td>{action.maxOutcomeBytes}</td>
                   <td className="dashboard-code">
-                    {action.kind === "record"
-                      ? "None"
-                      : JSON.stringify(action.inputs)}
+                    {action.kind === "workflow-dispatch"
+                      ? JSON.stringify(action.inputs)
+                      : "None"}
                   </td>
                 </tr>
               ))}
@@ -514,7 +513,7 @@ function ConfigurationSection({
 
       <h3>Targets and templates</h3>
       {config.targets.length === 0 && config.templates.length === 0 ? (
-        <EmptyState text="No host targets or agent templates are configured in this phase." />
+        <EmptyState text="No host targets or agent templates are configured." />
       ) : (
         <div className="dashboard-detail-grid">
           <dl>
@@ -545,6 +544,9 @@ function actionTargetDetail(
 ): string {
   if (action.kind === "record") {
     return action.label;
+  }
+  if (action.kind === "host-reconciliation") {
+    return `target=${action.targetId}`;
   }
   return `${action.provider}:${action.repository}@${action.ref} · ${action.workflow}`;
 }

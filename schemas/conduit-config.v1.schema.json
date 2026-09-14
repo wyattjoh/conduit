@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://conduit.dev/schemas/conduit-config.v1.schema.json",
   "title": "Conduit configuration v1",
-  "$comment": "JSON Schema maxLength and propertyNames checks are structural Unicode code-point checks, not UTF-8 byte limits. parseConfig is authoritative for UTF-8 byte limits on workflow repository/workflow/ref values, input keys and values, and aggregate serialized inputs; schema-valid data may still fail runtime validation. parseConfig also rejects duplicate GitHub source repository/ref partition identities.",
+  "$comment": "JSON Schema maxLength and propertyNames checks are structural Unicode code-point checks, not UTF-8 byte limits. parseConfig is authoritative for UTF-8 byte limits on workflow and target values, input keys and values, and aggregate serialized inputs; schema-valid data may still fail runtime validation. parseConfig also rejects duplicate GitHub source repository/ref partition identities.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "secrets", "sources", "routes", "actions"],
@@ -78,6 +78,48 @@
         ]
       }
     },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "provider",
+          "repository",
+          "checkoutPath",
+          "defaultBranch",
+          "warmupOperation"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "provider": { "enum": ["github", "forgejo"] },
+          "repository": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "checkoutPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "defaultBranch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "remote": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "warmupOperation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "herdrSession": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "secretRef": { "type": "string", "minLength": 1, "maxLength": 512 }
+        }
+      }
+    },
     "routes": {
       "type": "array",
       "items": {
@@ -119,6 +161,22 @@
               "kind": { "const": "record" },
               "label": { "type": "string", "minLength": 1 },
               "secretRef": { "type": "string", "minLength": 1 },
+              "maxOutcomeBytes": {
+                "type": "integer",
+                "minimum": 128,
+                "maximum": 1048576
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "targetId"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "host-reconciliation" },
+              "label": { "type": "string", "minLength": 1 },
+              "targetId": { "type": "string", "minLength": 1 },
               "maxOutcomeBytes": {
                 "type": "integer",
                 "minimum": 128,

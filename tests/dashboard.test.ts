@@ -76,6 +76,19 @@ function makeSensitiveConfig(): ConduitConfig {
         actionIds: ["dispatch-update"],
       },
     ],
+    targets: [
+      {
+        id: "consumer",
+        provider: "github",
+        repository: "example/consumer",
+        checkoutPath: "/srv/consumer",
+        defaultBranch: "main",
+        remote: "origin",
+        warmupOperation: "project-update",
+        herdrSession: "consumer",
+        secretRef: "github-token",
+      },
+    ],
     actions: [
       {
         id: "dispatch-update",
@@ -206,6 +219,7 @@ describe("dashboard read model", () => {
       maxAttempts: 3,
       retryBaseDelayMs: 10,
       maxOutcomeBytes: 4_096,
+      hostReconciliation: undefined,
       acquireProcessLease: true,
     });
 
@@ -238,6 +252,12 @@ describe("dashboard read model", () => {
     expect(dashboard.config.sources[0]?.secretRef).toBe("github-token");
     expect(dashboard.config.routes[0]?.id).toBe("dispatch-green");
     expect(dashboard.config.actions[0]?.secretRef).toBe("github-token");
+    expect(dashboard.config.targets[0]).toMatchObject({
+      id: "consumer",
+      checkoutPath: "[redacted]/consumer",
+      herdrSession: "consumer",
+      secretRef: "github-token",
+    });
     expect(dashboard.events[0]?.receiptCount).toBe(1);
     expect(dashboard.events[0]?.routeIds).toEqual(["dispatch-green"]);
     expect(dashboard.events[0]?.actionIds).toEqual(["dispatch-update"]);
@@ -282,6 +302,9 @@ describe("dashboard read model", () => {
     expect(serialized).not.toContain("/run/secrets/");
     expect(serialized).not.toContain("/run/credentials/");
     expect(apiSerialized).not.toContain("/run/credentials/");
+    expect(serialized).not.toContain("/srv/consumer");
+    expect(apiSerialized).not.toContain("/srv/consumer");
+    expect(rendered).not.toContain("/srv/consumer");
     expect(serialized).toContain("safe receipt");
     expect(rendered).not.toContain("/run/credentials/");
 
@@ -324,6 +347,7 @@ describe("dashboard read model", () => {
       maxAttempts: 3,
       retryBaseDelayMs: 10,
       maxOutcomeBytes: 4_096,
+      hostReconciliation: undefined,
       acquireProcessLease: true,
     });
 
@@ -426,6 +450,7 @@ describe("dashboard read model", () => {
       forgejoWorkflowProvider: undefined,
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
+      hostReconciliation: undefined,
       now: clock.now,
       leaseTimer: undefined,
       leaseDurationMs: 1_000,
@@ -506,6 +531,7 @@ describe("dashboard read model", () => {
       forgejoWorkflowProvider: undefined,
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
+      hostReconciliation: undefined,
       now: emptyClock.now,
       leaseTimer: undefined,
       leaseDurationMs: 1_000,
@@ -547,6 +573,7 @@ describe("dashboard read model", () => {
       forgejoWorkflowProvider: undefined,
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
+      hostReconciliation: undefined,
       now: staleClock.now,
       leaseTimer: undefined,
       leaseDurationMs: 1_000,
@@ -580,6 +607,7 @@ describe("dashboard read model", () => {
       forgejoWorkflowProvider: undefined,
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
+      hostReconciliation: undefined,
       now: failedClock.now,
       leaseTimer: undefined,
       leaseDurationMs: 1_000,

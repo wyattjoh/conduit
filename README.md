@@ -20,7 +20,7 @@ Ticket 03 and ticket 04 add provider-neutral workflow-dispatch actions for GitHu
 
 Ticket 06 unifies relay and polling delivery. A newly accepted webhook receipt is durably written and acknowledged first, then triggers one forced exact-check poll through the same serialized source, ledger, router, and action seams. Scheduled polling remains the five-minute recovery path. Both observations retain their provider delivery IDs and observation mode, while one canonical green revision still creates at most one action plan per configuration revision. Action snapshots retain route IDs, attempt history, bounded correlation evidence, and external run identities so restart recovery remains inspectable.
 
-No GitHub or Forgejo network client is bundled in the portable core. The Cloudflare relay is an independently deployed Alchemy package; Conduit consumes it through an authenticated mailbox client. Host reconciliation and agent execution remain later phases. Ticket 07 adds a read-only dashboard/API; it does not add forge clients, host authority, or browser mutations.
+No GitHub or Forgejo network client is bundled in the portable core. The Cloudflare relay is an independently deployed Alchemy package; Conduit consumes it through an authenticated mailbox client. Ticket 11 adds opt-in host reconciliation for one managed checkout through injected revision, project-operation, and session-restart seams; agent execution remains a later phase. Ticket 07's read-only dashboard/API remains unchanged and does not add forge clients, host authority, or browser mutations.
 
 ## Configuration
 
@@ -53,11 +53,11 @@ No GitHub or Forgejo network client is bundled in the portable core. The Cloudfl
 }
 ```
 
-The parser rejects duplicate identifiers, unresolved source/action/secret references, unsupported action kinds, malformed values, and secret values. A GitHub source uses `provider: "github"`, `observationModes: ["poll"]` or `["poll", "webhook"]`, and may set `pollIntervalMs`; the default is `300000`. A workflow action uses `kind: "workflow-dispatch"`, `provider: "github"` or `"forgejo"`, `repository`, `workflow`, `ref`, bounded string `inputs`, and a required `secretRef`. Input values may use `${event.sha}`, `${event.repository}`, `${event.ref}`, and related event placeholders. The JSON Schema supplies structural/code-point checks only; `parseConfig` is authoritative for UTF-8 byte limits on workflow fields, input keys and values, and aggregate serialized inputs, so schema-valid Unicode can still fail runtime validation. The normalized configuration contains explicit `undefined` values for omitted optional fields.
+The parser rejects duplicate identifiers, unresolved source/action/target/secret references, unsupported action kinds, malformed values, and secret values. A GitHub source uses `provider: "github"`, `observationModes: ["poll"]` or `["poll", "webhook"]`, and may set `pollIntervalMs`; the default is `300000`. A workflow action uses `kind: "workflow-dispatch"`, `provider: "github"` or `"forgejo"`, `repository`, `workflow`, `ref`, bounded string `inputs`, and a required `secretRef`. A host-reconciliation action uses `kind: "host-reconciliation"` and references a managed `targets` entry containing the provider repository, absolute checkout path, default branch, warm-up operation, and optional provider credential reference. Input values may use `${event.sha}`, `${event.repository}`, `${event.ref}`, and related event placeholders. The JSON Schema supplies structural/code-point checks only; `parseConfig` is authoritative for UTF-8 byte limits on workflow fields, target values, input keys and values, and aggregate serialized inputs, so schema-valid Unicode can still fail runtime validation. The normalized configuration contains explicit `undefined` values for omitted optional fields.
 
 ## Injected forge providers
 
-`GitHubSourceProvider` is the read-only source seam. Its `poll` method receives the configured repository/ref and the last durable conditional cursor, then returns a normalized branch SHA, required-check policy, and check runs. `WorkflowProvider` is the provider-neutral mutation seam for workflow discovery, dispatch, and uncertain-dispatch reconciliation; `GitHubWorkflowProvider` and `ForgejoWorkflowProvider` are compatibility names for the same contract. Tests and deployments provide these adapters; Conduit does not access forge credentials itself. A successful check run for another SHA cannot make the watched revision green.
+`GitHubSourceProvider` is the read-only source seam. Its `poll` method receives the configured repository/ref and the last durable conditional cursor, then returns a normalized branch SHA, required-check policy, and check runs. `RepositoryRevisionProvider` is the read-only exact-branch/check seam used by host reconciliation. `WorkflowProvider` is the provider-neutral mutation seam for workflow discovery, dispatch, and uncertain-dispatch reconciliation; `GitHubWorkflowProvider` and `ForgejoWorkflowProvider` are compatibility names for the same contract. Tests and deployments provide these adapters; Conduit does not access forge credentials itself. A successful check run for another SHA cannot make the watched revision green.
 
 ## Cloudflare GitHub relay
 
@@ -76,7 +76,7 @@ Local tests use `InMemoryRelayStorage` and an injected `RelayTransport`; no Clou
 
 ## Tailnet dashboard
 
-`src/dashboard.ts` projects the existing `ConduitApplication.inspect()` result into a bounded read-only JSON model. It includes effective sources, routes, actions, derived polling schedules, named secret references, source health and redacted cursors, relay lag or an explicit unknown state, queue depth, recent canonical events, route fan-out, action attempts, retry timing, external run IDs, terminal evidence, and blockers. Targets and agent templates are explicit empty collections until those phases exist.
+`src/dashboard.ts` projects the existing `ConduitApplication.inspect()` result into a bounded read-only JSON model. It includes effective sources, routes, actions, derived polling schedules, named secret references, safe managed-target projections, source health and redacted cursors, relay lag or an explicit unknown state, queue depth, recent canonical events, route fan-out, action attempts, retry timing, external run IDs, terminal evidence, and blockers. Agent templates remain an explicit empty collection until that phase exists.
 
 The browser client is a React single-page application built by `bun run build:dashboard`. The dashboard handler exposes only these `GET` routes:
 
@@ -137,6 +137,15 @@ bun run src/cli.ts run --config examples/github-workflow.config.json --database 
 bun run src/cli.ts run --config examples/forgejo-workflow.config.json --database .conduit.sqlite \
   --forgejo-workflow-provider-module ./forgejo-workflow-provider.ts \
   --forgejo-secret-resolver-module ./forgejo-secret-resolver.ts
+# Host reconciliation additionally requires revision-provider, project-operation,
+# an explicit trusted absolute SSH executable for SSH remotes, and (when a target
+# declares a Herdr session) a session-restarter module. HTTPS remotes do not need SSH.
+conduit run --config examples/host-reconciliation.config.json --database .conduit.sqlite \
+  --github-revision-provider-module ./github-revision-provider.ts \
+  --project-operation-module ./project-operations.ts \
+  --session-restarter-module ./session-restarter.ts \
+  --ssh-executable /usr/bin/ssh \
+  --credentials-directory /run/credentials/conduit
 bun run src/cli.ts inspect --config examples/bootstrap.config.json --database .conduit.sqlite
 ```
 
@@ -146,9 +155,12 @@ The inspect projection shows secret references by name and never resolves or pri
 
 The repository exports a reusable Nix package and NixOS module through `flake.nix`. The
 module keeps the portable JSON contract authoritative while providing typed options for
-`services.conduit.secrets`, `sources`, `routes`, and `actions`. The flake package pins the
-small React runtime dependency set by integrity hash so the packaged dashboard is built
-without a mutable dependency install:
+`services.conduit.secrets`, `sources`, `targets`, `routes`, and `actions`. Host-reconciliation
+services inject separate repository-revision provider and named public project-operation and
+session-restarter modules, and supply the immutable OpenSSH executable for SSH remotes; their
+managed checkout paths are included in the service's writable paths. The flake
+package pins the small React runtime dependency set by integrity hash so the packaged dashboard
+is built without a mutable dependency install:
 
 ```nix
 services.conduit = {

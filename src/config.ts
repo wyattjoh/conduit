@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isAbsolute, parse as parsePath, resolve } from "node:path";
 import type {
   ActionConfig,
   ConduitConfig,
+  HostTargetConfig,
   EventPredicate,
   EventState,
   ObservationMode,
@@ -31,6 +33,9 @@ const MAX_WORKFLOW_INPUTS_BYTES = 8_192;
 const MAX_WORKFLOW_FIELD_BYTES = 512;
 const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic", "github"]);
 const WORKFLOW_PROVIDERS = new Set<WorkflowProviderName>(["github", "forgejo"]);
+const HOST_TARGET_MAX_BYTES = 512;
+const SAFE_GIT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const OBSERVATION_MODES = new Set<ObservationMode>([
   "synthetic",
   "poll",
@@ -87,7 +92,15 @@ export function parseConfig(document: unknown): ConduitConfig {
 
   assertKnownKeys(
     root,
-    ["$schema", "version", "secrets", "sources", "routes", "actions"],
+    [
+      "$schema",
+      "version",
+      "secrets",
+      "sources",
+      "targets",
+      "routes",
+      "actions",
+    ],
     "configuration",
     issues,
   );
@@ -97,12 +110,22 @@ export function parseConfig(document: unknown): ConduitConfig {
 
   const secrets = parseSecrets(root.secrets, issues);
   const sources = parseSources(root.sources, issues);
+  const targets = parseTargets(root.targets, issues);
   const routes = parseRoutes(root.routes, issues);
   const actions = parseActions(root.actions, issues);
 
   const secretNames = new Set(secrets.map((secret) => secret.name));
   const sourceIds = new Set(sources.map((source) => source.id));
   const actionIds = new Set(actions.map((action) => action.id));
+  const targetIds = new Set(targets.map((target) => target.id));
+
+  for (const target of targets) {
+    if (target.secretRef !== undefined && !secretNames.has(target.secretRef)) {
+      issues.push(
+        `targets.${target.id}.secretRef references unknown secret '${target.secretRef}'`,
+      );
+    }
+  }
 
   for (const source of sources) {
     if (source.secretRef !== undefined && !secretNames.has(source.secretRef)) {
@@ -128,9 +151,21 @@ export function parseConfig(document: unknown): ConduitConfig {
   }
 
   for (const action of actions) {
-    if (action.secretRef !== undefined && !secretNames.has(action.secretRef)) {
+    if (
+      (action.kind === "record" || action.kind === "workflow-dispatch") &&
+      action.secretRef !== undefined &&
+      !secretNames.has(action.secretRef)
+    ) {
       issues.push(
         `actions.${action.id}.secretRef references unknown secret '${action.secretRef}'`,
+      );
+    }
+    if (
+      action.kind === "host-reconciliation" &&
+      !targetIds.has(action.targetId)
+    ) {
+      issues.push(
+        `actions.${action.id}.targetId references unknown target '${action.targetId}'`,
       );
     }
   }
@@ -143,14 +178,26 @@ export function parseConfig(document: unknown): ConduitConfig {
     version: CONFIG_VERSION,
     secrets,
     sources,
+    targets,
     routes,
     actions,
   } satisfies Omit<ConduitConfig, "revision">;
 
+  const revisionDocument =
+    targets.length === 0
+      ? {
+          version: CONFIG_VERSION,
+          secrets,
+          sources,
+          routes,
+          actions,
+        }
+      : withoutRevision;
+
   return {
     ...withoutRevision,
     revision: createHash("sha256")
-      .update(JSON.stringify(withoutRevision))
+      .update(JSON.stringify(revisionDocument))
       .digest("hex"),
   };
 }
@@ -394,6 +441,153 @@ function parseObservationModes(
   return modes;
 }
 
+/**
+ * Parse the declarative managed-host target registry.
+ *
+ * @param value Raw target array, or undefined when host reconciliation is not configured.
+ * @param issues Validation issue accumulator.
+ * @returns Normalized managed-host targets.
+ */
+function parseTargets(value: unknown, issues: string[]): HostTargetConfig[] {
+  if (value === undefined) {
+    return [];
+  }
+  const values = asArray(value, "configuration.targets", issues);
+  if (values === undefined) {
+    return [];
+  }
+
+  const targets: HostTargetConfig[] = [];
+  for (const [index, entry] of values.entries()) {
+    const path = `targets[${index}]`;
+    const record = asRecord(entry, path, issues);
+    if (record === undefined) {
+      continue;
+    }
+
+    assertKnownKeys(
+      record,
+      [
+        "id",
+        "provider",
+        "repository",
+        "checkoutPath",
+        "defaultBranch",
+        "remote",
+        "warmupOperation",
+        "herdrSession",
+        "secretRef",
+      ],
+      path,
+      issues,
+    );
+    const id = boundedRequiredString(
+      record.id,
+      `${path}.id`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+    const provider = enumValue(
+      record.provider,
+      WORKFLOW_PROVIDERS,
+      `${path}.provider`,
+      issues,
+    );
+    const repository = boundedRequiredString(
+      record.repository,
+      `${path}.repository`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+    const checkoutPath = boundedRequiredString(
+      record.checkoutPath,
+      `${path}.checkoutPath`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+    const defaultBranch = boundedRequiredString(
+      record.defaultBranch,
+      `${path}.defaultBranch`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+    const remote =
+      boundedOptionalString(
+        record.remote,
+        `${path}.remote`,
+        HOST_TARGET_MAX_BYTES,
+        issues,
+      ) ?? "origin";
+    const warmupOperation = boundedRequiredString(
+      record.warmupOperation,
+      `${path}.warmupOperation`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+    const herdrSession = boundedOptionalString(
+      record.herdrSession,
+      `${path}.herdrSession`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+    const secretRef = boundedOptionalString(
+      record.secretRef,
+      `${path}.secretRef`,
+      HOST_TARGET_MAX_BYTES,
+      issues,
+    );
+
+    if (
+      id === undefined ||
+      provider === undefined ||
+      repository === undefined ||
+      checkoutPath === undefined ||
+      defaultBranch === undefined ||
+      warmupOperation === undefined
+    ) {
+      continue;
+    }
+    if (!isAbsolute(checkoutPath)) {
+      issues.push(`${path}.checkoutPath must be an absolute path`);
+    } else if (resolve(checkoutPath) === parsePath(checkoutPath).root) {
+      issues.push(`${path}.checkoutPath must not be the filesystem root`);
+    }
+    if (!SAFE_GIT_NAME.test(remote)) {
+      issues.push(
+        `${path}.remote must contain only letters, numbers, '.', '_', or '-'`,
+      );
+    }
+    if (!SAFE_BRANCH.test(defaultBranch) || !isSafeGitBranch(defaultBranch)) {
+      issues.push(`${path}.defaultBranch is not a safe Git branch name`);
+    }
+    if (herdrSession !== undefined && !SAFE_GIT_NAME.test(herdrSession)) {
+      issues.push(`${path}.herdrSession is not a safe unit instance name`);
+    }
+    if (remote.length === 0) {
+      issues.push(`${path}.remote must be a non-empty string`);
+    }
+    targets.push({
+      id,
+      provider,
+      repository,
+      checkoutPath,
+      defaultBranch,
+      remote,
+      warmupOperation,
+      herdrSession,
+      secretRef,
+    });
+  }
+
+  assertUnique(
+    targets.map((target) => target.id),
+    "target id",
+    "targets",
+    issues,
+  );
+  return targets;
+}
+
 function parseRoutes(value: unknown, issues: string[]): RouteConfig[] {
   const values = asArray(value, "configuration.routes", issues);
   if (values === undefined) {
@@ -610,6 +804,35 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
       continue;
     }
 
+    if (kind === "host-reconciliation") {
+      assertKnownKeys(
+        record,
+        ["id", "kind", "label", "targetId", "maxOutcomeBytes"],
+        path,
+        issues,
+      );
+      const targetId = requiredString(
+        record.targetId,
+        `${path}.targetId`,
+        issues,
+      );
+      if (
+        id !== undefined &&
+        label !== undefined &&
+        maxOutcomeBytes !== undefined &&
+        targetId !== undefined
+      ) {
+        actions.push({
+          id,
+          kind,
+          label,
+          targetId,
+          maxOutcomeBytes,
+        });
+      }
+      continue;
+    }
+
     assertKnownKeys(
       record,
       ["id", "kind", "label", "secretRef", "maxOutcomeBytes"],
@@ -617,7 +840,7 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
       issues,
     );
     issues.push(
-      `${path}.kind must be 'record' or 'workflow-dispatch' in this phase`,
+      `${path}.kind must be 'record', 'workflow-dispatch', or 'host-reconciliation'`,
     );
   }
 
@@ -748,6 +971,56 @@ function optionalString(
     return undefined;
   }
   return requiredString(value, path, issues);
+}
+
+function boundedOptionalString(
+  value: unknown,
+  path: string,
+  maxBytes: number,
+  issues: string[],
+): string | undefined {
+  const string = optionalString(value, path, issues);
+  if (string !== undefined && byteLength(string) > maxBytes) {
+    issues.push(`${path} must be no more than ${maxBytes} bytes`);
+    return undefined;
+  }
+  return string;
+}
+
+/**
+ * Check whether a branch name is safe to place in a Git refspec or revision lookup.
+ *
+ * @param branch Branch name without the refs/heads/ prefix.
+ * @returns True when the branch satisfies Git's unsafe-ref restrictions.
+ */
+export function isSafeGitBranch(branch: string): boolean {
+  if (
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.includes("//") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    branch.includes("\\") ||
+    [...branch].some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return (
+        codePoint <= 0x20 || codePoint === 0x7f || "~^:?*[]".includes(character)
+      );
+    })
+  ) {
+    return false;
+  }
+  return branch
+    .split("/")
+    .every(
+      (part) =>
+        part.length > 0 &&
+        part !== "." &&
+        part !== ".." &&
+        !part.startsWith(".") &&
+        !part.endsWith(".") &&
+        !part.endsWith(".lock"),
+    );
 }
 
 function parseStringArray(

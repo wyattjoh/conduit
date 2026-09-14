@@ -33,6 +33,7 @@ import type {
   WorkflowProvider,
 } from "./types.ts";
 import { DefaultActionExecutor } from "./executors.ts";
+import type { HostReconciliationDependencies } from "./reconciliation.ts";
 import { isValidIsoTimestamp as isValidDateString } from "./time.ts";
 import {
   parseRelayMailboxBatch,
@@ -83,6 +84,8 @@ export interface ConduitApplicationOptions {
   readonly maxOutcomeBytes: number | undefined;
   /** Whether this application owns the database process lease, or undefined for true. */
   readonly acquireProcessLease: boolean | undefined;
+  /** Host-reconciliation dependencies, or undefined when that action kind is unavailable. */
+  readonly hostReconciliation: HostReconciliationDependencies | undefined;
 }
 
 /**
@@ -109,6 +112,7 @@ export function defaultApplicationOptions(
     retryBaseDelayMs: DEFAULT_RETRY_BASE_DELAY_MS,
     maxOutcomeBytes: DEFAULT_MAX_OUTCOME_BYTES,
     acquireProcessLease: true,
+    hostReconciliation: undefined,
   };
 }
 
@@ -340,6 +344,9 @@ export class ConduitApplication {
         options.secretResolver,
         options.forgejoWorkflowProvider,
         options.forgejoSecretResolver,
+        options.hostReconciliation === undefined
+          ? undefined
+          : { ...options.hostReconciliation, targets: config.targets },
       );
     this.githubProvider = options.githubProvider;
     if (options.acquireProcessLease ?? true) {

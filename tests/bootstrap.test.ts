@@ -187,6 +187,7 @@ function makeOptions(
     leaseTimer: undefined,
     secretResolver: undefined,
     forgejoSecretResolver: undefined,
+    hostReconciliation: undefined,
     acquireProcessLease: true,
   };
 }
@@ -923,6 +924,7 @@ describe("github polling", () => {
         forgejoWorkflowProvider: undefined,
         secretResolver: undefined,
         forgejoSecretResolver: undefined,
+        hostReconciliation: undefined,
       },
     );
     const forceExitCode = await runCli(
@@ -940,6 +942,7 @@ describe("github polling", () => {
         forgejoWorkflowProvider: undefined,
         secretResolver: undefined,
         forgejoSecretResolver: undefined,
+        hostReconciliation: undefined,
       },
     );
     const application = new ConduitApplication(

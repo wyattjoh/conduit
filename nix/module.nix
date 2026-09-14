@@ -47,6 +47,47 @@ let
     };
   };
 
+  targetModule = {
+    options = {
+      provider = mkOption {
+        type = types.enum [ "github" "forgejo" ];
+        description = "Forge provider owning the managed repository.";
+      };
+      repository = mkOption {
+        type = types.str;
+        description = "Canonical provider repository identity.";
+      };
+      checkoutPath = mkOption {
+        type = types.str;
+        description = "Absolute persistent checkout path reconciled on the host.";
+      };
+      defaultBranch = mkOption {
+        type = types.str;
+        default = "main";
+        description = "Default branch that must be checked out and fast-forwarded.";
+      };
+      remote = mkOption {
+        type = types.str;
+        default = "origin";
+        description = "Git remote name used for the ref-scoped fetch.";
+      };
+      warmupOperation = mkOption {
+        type = types.str;
+        description = "Named public project operation used after fast-forward.";
+      };
+      herdrSession = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional Herdr session associated with this project.";
+      };
+      secretRef = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional named credential used to read the provider revision.";
+      };
+    };
+  };
+
   predicateModule = {
     options = {
       state = mkOption {
@@ -98,7 +139,7 @@ let
   actionType = types.submodule {
     options = {
       kind = mkOption {
-        type = types.enum [ "record" "workflow-dispatch" ];
+        type = types.enum [ "record" "workflow-dispatch" "host-reconciliation" ];
         default = "record";
       };
       label = mkOption {
@@ -133,6 +174,10 @@ let
         type = types.int;
         default = 4096;
       };
+      targetId = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+      };
     };
   };
 
@@ -146,6 +191,18 @@ let
     }
     // lib.optionalAttrs (source.secretRef != null) {
       secretRef = source.secretRef;
+    };
+
+  toConfigTarget = name: target:
+    {
+      id = name;
+      inherit (target) provider repository checkoutPath defaultBranch remote warmupOperation;
+    }
+    // lib.optionalAttrs (target.herdrSession != null) {
+      herdrSession = target.herdrSession;
+    }
+    // lib.optionalAttrs (target.secretRef != null) {
+      secretRef = target.secretRef;
     };
 
   toConfigPredicate = predicate:
@@ -171,6 +228,11 @@ let
       // lib.optionalAttrs (action.secretRef != null) {
         secretRef = action.secretRef;
       }
+    else if action.kind == "host-reconciliation" then
+      {
+        id = name;
+        inherit (action) kind label targetId maxOutcomeBytes;
+      }
     else
       {
         id = name;
@@ -182,6 +244,7 @@ let
     version = 1;
     secrets = lib.mapAttrsToList (name: _secret: { inherit name; }) cfg.secrets;
     sources = lib.mapAttrsToList toConfigSource cfg.sources;
+    targets = lib.mapAttrsToList toConfigTarget cfg.targets;
     routes = lib.mapAttrsToList toConfigRoute cfg.routes;
     actions = lib.mapAttrsToList toConfigAction cfg.actions;
   };
@@ -202,7 +265,7 @@ let
     PrivateTmp = true;
     PrivateDevices = true;
     PrivateMounts = true;
-    ProtectHome = true;
+    ProtectHome = if targetValues == [ ] then true else "read-only";
     ProtectSystem = "strict";
     ProtectKernelTunables = true;
     ProtectKernelModules = true;
@@ -212,7 +275,7 @@ let
     RestrictRealtime = true;
     RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
     CapabilityBoundingSet = [ "" ];
-    ReadWritePaths = [ statePath ];
+    ReadWritePaths = [ statePath ] ++ (map (target: target.checkoutPath) targetValues);
   };
 
   credentialSpecs = lib.mapAttrsToList (
@@ -230,13 +293,23 @@ let
     if cfg.githubWorkflowProviderModule == null then "" else " --github-workflow-provider-module ${shellQuote cfg.githubWorkflowProviderModule}";
   forgejoWorkflowFlag =
     if cfg.forgejoWorkflowProviderModule == null then "" else " --forgejo-workflow-provider-module ${shellQuote cfg.forgejoWorkflowProviderModule}";
+  githubRevisionFlag =
+    if cfg.githubRevisionProviderModule == null then "" else " --github-revision-provider-module ${shellQuote cfg.githubRevisionProviderModule}";
+  forgejoRevisionFlag =
+    if cfg.forgejoRevisionProviderModule == null then "" else " --forgejo-revision-provider-module ${shellQuote cfg.forgejoRevisionProviderModule}";
+  projectOperationFlag =
+    if cfg.projectOperationModule == null then "" else " --project-operation-module ${shellQuote cfg.projectOperationModule}";
   workflowProviderFlag =
     if cfg.workflowProviderModule == null then "" else " --workflow-provider-module ${shellQuote cfg.workflowProviderModule}";
   secretResolverFlag =
     if cfg.secretResolverModule == null then "" else " --secret-resolver-module ${shellQuote cfg.secretResolverModule}";
   forgejoSecretResolverFlag =
     if cfg.forgejoSecretResolverModule == null then "" else " --forgejo-secret-resolver-module ${shellQuote cfg.forgejoSecretResolverModule}";
-  runFlags = "${workflowProviderFlag}${githubWorkflowFlag}${forgejoWorkflowFlag}${secretResolverFlag}${forgejoSecretResolverFlag}";
+  sessionRestarterFlag =
+    if cfg.sessionRestarterModule == null then "" else " --session-restarter-module ${shellQuote cfg.sessionRestarterModule}";
+  trustedSshExecutable = "${pkgs.openssh}/bin/ssh";
+  sshExecutableFlag = " --ssh-executable ${shellQuote trustedSshExecutable}";
+  runFlags = "${workflowProviderFlag}${githubWorkflowFlag}${forgejoWorkflowFlag}${githubRevisionFlag}${forgejoRevisionFlag}${projectOperationFlag}${sessionRestarterFlag}${sshExecutableFlag}${secretResolverFlag}${forgejoSecretResolverFlag}";
   pollCommand =
     if sourceHasPoll then
       "${cfg.package}/bin/conduit poll --config ${shellQuote "/etc/conduit/config.json"} --database ${shellQuote databasePath}${providerFlag}"
@@ -283,7 +356,9 @@ let
     || isTailnetHost host;
 
   sourceValues = lib.attrValues cfg.sources;
+  targetValues = lib.attrValues cfg.targets;
   actionValues = lib.attrValues cfg.actions;
+  targetNames = lib.attrNames cfg.targets;
   secretNames = lib.attrNames cfg.secrets;
   secretNameAssertions = map (name: {
     assertion = builtins.match "^[A-Za-z0-9][A-Za-z0-9._-]*$" name != null;
@@ -298,6 +373,53 @@ let
   sourceHasPoll = lib.any (source: source.provider == "github" && lib.elem "poll" source.observationModes) sourceValues;
   hasGithubWorkflow = lib.any (action: action.kind == "workflow-dispatch" && action.provider == "github") actionValues;
   hasForgejoWorkflow = lib.any (action: action.kind == "workflow-dispatch" && action.provider == "forgejo") actionValues;
+  hasHostReconciliation = lib.any (action: action.kind == "host-reconciliation") actionValues;
+  hasGithubRevisionTarget = lib.any (target: target.provider == "github") targetValues;
+  hasForgejoRevisionTarget = lib.any (target: target.provider == "forgejo") targetValues;
+  hasHerdrSessionTarget = lib.any (target: target.herdrSession != null) targetValues;
+  hostTargetAssertions = lib.concatMap (
+    action:
+    if action.kind != "host-reconciliation" then [ ] else [
+      {
+        assertion = action.targetId != null && action.targetId != "";
+        message = "Conduit host-reconciliation actions must set targetId.";
+      }
+      {
+        assertion = action.targetId == null || lib.elem action.targetId targetNames;
+        message = "Conduit host-reconciliation action targetId must reference a declared target.";
+      }
+    ]
+  ) actionValues;
+  targetAssertions = lib.concatMap (
+    target:
+    [
+      {
+        assertion = lib.hasPrefix "/" target.checkoutPath && target.checkoutPath != "/";
+        message = "Conduit host target checkoutPath must be an absolute non-root path.";
+      }
+      {
+        assertion = builtins.match "^[A-Za-z0-9][A-Za-z0-9._-]*$" target.remote != null;
+        message = "Conduit host target remote must be a safe Git remote name.";
+      }
+      {
+        assertion = builtins.match "^[A-Za-z0-9][A-Za-z0-9._/-]*$" target.defaultBranch != null;
+        message = "Conduit host target defaultBranch must be a safe Git branch name.";
+      }
+      {
+        assertion = target.warmupOperation != "";
+        message = "Conduit host target warmupOperation must be non-empty.";
+      }
+      {
+        assertion = target.herdrSession == null
+          || builtins.match "^[A-Za-z0-9][A-Za-z0-9._-]*$" target.herdrSession != null;
+        message = "Conduit host target herdrSession must be a safe unit instance name.";
+      }
+      {
+        assertion = target.secretRef == null || lib.elem target.secretRef secretNames;
+        message = "Conduit host target secretRef must reference a declared secret.";
+      }
+    ]
+  ) targetValues;
   workflowActionAssertions = lib.concatMap (
     action:
     [
@@ -336,6 +458,22 @@ let
       message = "Conduit GitHub polling requires services.conduit.githubProviderModule.";
     }
     {
+      assertion = !hasHostReconciliation || cfg.projectOperationModule != null;
+      message = "Host-reconciliation actions require services.conduit.projectOperationModule.";
+    }
+    {
+      assertion = !hasGithubRevisionTarget || cfg.githubRevisionProviderModule != null;
+      message = "GitHub host targets require services.conduit.githubRevisionProviderModule.";
+    }
+    {
+      assertion = !hasForgejoRevisionTarget || cfg.forgejoRevisionProviderModule != null;
+      message = "Forgejo host targets require services.conduit.forgejoRevisionProviderModule.";
+    }
+    {
+      assertion = !hasHerdrSessionTarget || cfg.sessionRestarterModule != null;
+      message = "Conduit host targets with a Herdr session require services.conduit.sessionRestarterModule.";
+    }
+    {
       assertion = !hasGithubWorkflow || (cfg.githubWorkflowProviderModule != null || cfg.workflowProviderModule != null);
       message = "GitHub workflow actions require a configured workflow provider module.";
     }
@@ -358,7 +496,9 @@ let
   ]
   ++ secretNameAssertions
   ++ credentialPathAssertions
-  ++ workflowActionAssertions;
+  ++ workflowActionAssertions
+  ++ hostTargetAssertions
+  ++ targetAssertions;
 
 in
 {
@@ -401,6 +541,12 @@ in
       description = "Typed source definitions rendered into Conduit configuration v1.";
     };
 
+    targets = mkOption {
+      type = types.attrsOf (types.submodule targetModule);
+      default = { };
+      description = "Typed managed host checkouts rendered into Conduit configuration v1.";
+    };
+
     routes = mkOption {
       type = types.attrsOf (types.submodule routeModule);
       default = { };
@@ -410,7 +556,7 @@ in
     actions = mkOption {
       type = types.attrsOf actionType;
       default = { };
-      description = "Typed recording and workflow-dispatch actions.";
+      description = "Typed recording, workflow-dispatch, and host-reconciliation actions.";
     };
 
     polling = {
@@ -436,6 +582,24 @@ in
       type = types.nullOr types.path;
       default = null;
       description = "Injected GitHubSourceProvider module used by scheduled polling.";
+    };
+
+    githubRevisionProviderModule = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Injected GitHub repository-revision provider for host reconciliation.";
+    };
+
+    forgejoRevisionProviderModule = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Injected Forgejo repository-revision provider for host reconciliation.";
+    };
+
+    projectOperationModule = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Injected named public project-operation registry for host reconciliation.";
     };
 
     workflowProviderModule = mkOption {
@@ -466,6 +630,12 @@ in
       type = types.nullOr types.path;
       default = null;
       description = "Optional custom Forgejo secret resolver module.";
+    };
+
+    sessionRestarterModule = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Injected project Herdr-session restart module.";
     };
 
     dashboard = {

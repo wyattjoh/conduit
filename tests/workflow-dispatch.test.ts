@@ -138,6 +138,7 @@ function makeOptions(
     forgejoWorkflowProvider: undefined,
     secretResolver,
     forgejoSecretResolver: undefined,
+    hostReconciliation: undefined,
     acquireProcessLease: true,
     now,
     leaseTimer,
@@ -189,6 +190,7 @@ function makeForgejoOptions(
     forgejoWorkflowProvider: provider,
     secretResolver: undefined,
     forgejoSecretResolver: secretResolver,
+    hostReconciliation: undefined,
     acquireProcessLease: true,
     now,
     leaseTimer,
@@ -783,6 +785,7 @@ describe("workflow dispatch", () => {
       maxAttempts: 3,
       retryBaseDelayMs: 10,
       maxOutcomeBytes: 4_096,
+      hostReconciliation: undefined,
       acquireProcessLease: true,
     });
 

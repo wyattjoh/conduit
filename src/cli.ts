@@ -16,6 +16,10 @@ import {
   type ForgejoWorkflowProvider,
   type GitHubSourceProvider,
   type GitHubWorkflowProvider,
+  type HostReconciliationDependencies,
+  type ProjectOperation,
+  type ProjectSessionRestarter,
+  type RepositoryRevisionProvider,
   type SecretResolver,
 } from "./index.ts";
 
@@ -33,6 +37,8 @@ export interface CliDependencies {
   readonly secretResolver: SecretResolver | undefined;
   /** Runtime named-secret resolver scoped to Forgejo actions, or undefined when unavailable. */
   readonly forgejoSecretResolver: SecretResolver | undefined;
+  /** Host-reconciliation provider, operation, and boundary dependencies, or undefined when unavailable. */
+  readonly hostReconciliation: HostReconciliationDependencies | undefined;
 }
 
 /**
@@ -50,6 +56,7 @@ export async function runCli(
     forgejoWorkflowProvider: undefined,
     secretResolver: undefined,
     forgejoSecretResolver: undefined,
+    hostReconciliation: undefined,
   },
 ): Promise<number> {
   const [command, ...argumentsAfterCommand] = argv;
@@ -100,6 +107,14 @@ async function loadCliDependencies(
   let forgejoWorkflowProvider: ForgejoWorkflowProvider | undefined;
   let secretResolver: SecretResolver | undefined;
   let forgejoSecretResolver: SecretResolver | undefined;
+  let githubRevisionProvider: RepositoryRevisionProvider | undefined;
+  let forgejoRevisionProvider: RepositoryRevisionProvider | undefined;
+  let projectOperations:
+    | ReadonlyMap<string, ProjectOperation>
+    | Readonly<Record<string, ProjectOperation>>
+    | undefined;
+  let sessionRestarter: ProjectSessionRestarter | undefined;
+  let sshExecutable: string | undefined;
 
   if (command === "poll") {
     const modulePath = flag(argv, "--provider-module");
@@ -116,6 +131,38 @@ async function loadCliDependencies(
   }
 
   if (command === "ingest" || command === "run") {
+    const githubRevisionModulePath = flag(
+      argv,
+      "--github-revision-provider-module",
+    );
+    if (githubRevisionModulePath !== undefined) {
+      githubRevisionProvider = await loadRevisionProvider(
+        githubRevisionModulePath,
+        "githubRevisionProvider",
+      );
+    }
+    const forgejoRevisionModulePath = flag(
+      argv,
+      "--forgejo-revision-provider-module",
+    );
+    if (forgejoRevisionModulePath !== undefined) {
+      forgejoRevisionProvider = await loadRevisionProvider(
+        forgejoRevisionModulePath,
+        "forgejoRevisionProvider",
+      );
+    }
+    sshExecutable = flag(argv, "--ssh-executable");
+    const projectOperationModulePath = flag(argv, "--project-operation-module");
+    if (projectOperationModulePath !== undefined) {
+      projectOperations = await loadProjectOperations(
+        projectOperationModulePath,
+      );
+    }
+    const sessionRestarterModulePath = flag(argv, "--session-restarter-module");
+    if (sessionRestarterModulePath !== undefined) {
+      sessionRestarter = await loadSessionRestarter(sessionRestarterModulePath);
+    }
+
     const compatibilityModulePath = flag(argv, "--workflow-provider-module");
     if (compatibilityModulePath !== undefined) {
       const loaded = await loadModule(compatibilityModulePath);
@@ -207,6 +254,24 @@ async function loadCliDependencies(
     forgejoWorkflowProvider,
     secretResolver,
     forgejoSecretResolver,
+    hostReconciliation:
+      githubRevisionProvider === undefined &&
+      forgejoRevisionProvider === undefined &&
+      projectOperations === undefined &&
+      sessionRestarter === undefined &&
+      sshExecutable === undefined
+        ? undefined
+        : {
+            githubRevisionProvider,
+            forgejoRevisionProvider,
+            secretResolver,
+            forgejoSecretResolver,
+            projectOperations: projectOperations ?? new Map(),
+            sessionRestarter,
+            processRunner: undefined,
+            fileSystem: undefined,
+            sshExecutable,
+          },
   };
 }
 
@@ -242,6 +307,67 @@ async function loadSecretResolver(
   return resolver;
 }
 
+async function loadRevisionProvider(
+  modulePath: string,
+  exportName: string,
+): Promise<RepositoryRevisionProvider> {
+  const loaded = await loadModule(modulePath);
+  const provider =
+    loaded[exportName] ?? loaded.repositoryRevisionProvider ?? loaded.default;
+  if (!isRepositoryRevisionProvider(provider)) {
+    throw new Error(
+      `revision provider module ${modulePath} must export a RepositoryRevisionProvider as '${exportName}', 'repositoryRevisionProvider', or default`,
+    );
+  }
+  return provider;
+}
+
+async function loadProjectOperations(
+  modulePath: string,
+): Promise<
+  | ReadonlyMap<string, ProjectOperation>
+  | Readonly<Record<string, ProjectOperation>>
+> {
+  const loaded = await loadModule(modulePath);
+  const value = loaded.projectOperations ?? loaded.default;
+  if (value instanceof Map) {
+    for (const [name, operation] of value) {
+      if (typeof name !== "string" || !isProjectOperation(operation)) {
+        throw new Error(
+          `project operation module ${modulePath} must contain named ProjectOperation values`,
+        );
+      }
+    }
+    return value as ReadonlyMap<string, ProjectOperation>;
+  }
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    for (const [name, operation] of Object.entries(value)) {
+      if (!isProjectOperation(operation)) {
+        throw new Error(
+          `project operation module ${modulePath} must contain named ProjectOperation values (invalid '${name}')`,
+        );
+      }
+    }
+    return value as Readonly<Record<string, ProjectOperation>>;
+  }
+  throw new Error(
+    `project operation module ${modulePath} must export 'projectOperations' or a named ProjectOperation map as default`,
+  );
+}
+
+async function loadSessionRestarter(
+  modulePath: string,
+): Promise<ProjectSessionRestarter> {
+  const loaded = await loadModule(modulePath);
+  const value = loaded.sessionRestarter ?? loaded.default;
+  if (!isProjectSessionRestarter(value)) {
+    throw new Error(
+      `session restarter module ${modulePath} must export a ProjectSessionRestarter as 'sessionRestarter' or default`,
+    );
+  }
+  return value;
+}
+
 async function loadModule(path: string): Promise<Record<string, unknown>> {
   return (await import(pathToFileURL(resolve(path)).href)) as Record<
     string,
@@ -255,6 +381,39 @@ function isGitHubSourceProvider(value: unknown): value is GitHubSourceProvider {
     value !== null &&
     "poll" in value &&
     typeof value.poll === "function"
+  );
+}
+
+function isRepositoryRevisionProvider(
+  value: unknown,
+): value is RepositoryRevisionProvider {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "getRevision" in value &&
+    typeof value.getRevision === "function"
+  );
+}
+
+function isProjectOperation(value: unknown): value is ProjectOperation {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "inspect" in value &&
+    typeof value.inspect === "function" &&
+    "warm" in value &&
+    typeof value.warm === "function"
+  );
+}
+
+function isProjectSessionRestarter(
+  value: unknown,
+): value is ProjectSessionRestarter {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "restart" in value &&
+    typeof value.restart === "function"
   );
 }
 
@@ -328,6 +487,9 @@ async function runIngest(
     ...(dependencies.forgejoSecretResolver === undefined
       ? {}
       : { forgejoSecretResolver: dependencies.forgejoSecretResolver }),
+    ...(dependencies.hostReconciliation === undefined
+      ? {}
+      : { hostReconciliation: dependencies.hostReconciliation }),
   });
   try {
     const ingestion = application.ingestReceipt(receipt);
@@ -409,6 +571,9 @@ async function runActions(
     ...(dependencies.forgejoSecretResolver === undefined
       ? {}
       : { forgejoSecretResolver: dependencies.forgejoSecretResolver }),
+    ...(dependencies.hostReconciliation === undefined
+      ? {}
+      : { hostReconciliation: dependencies.hostReconciliation }),
   });
   try {
     const runs = await application.runPendingActions();
@@ -525,9 +690,9 @@ function readJsonFile(path: string): unknown {
 function printUsage(): void {
   console.error(`Usage:
   conduit validate --config <path>
-  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>] [--credentials-directory <path>]
+  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--github-revision-provider-module <path>] [--forgejo-revision-provider-module <path>] [--project-operation-module <path>] [--session-restarter-module <path>] [--ssh-executable <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>] [--credentials-directory <path>]
   conduit poll --config <path> [--source <id>] [--database <path>] [--provider-module <path>] [--watch] [--force-all]
-  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>] [--credentials-directory <path>]
+  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--github-workflow-provider-module <path>] [--forgejo-workflow-provider-module <path>] [--github-revision-provider-module <path>] [--forgejo-revision-provider-module <path>] [--project-operation-module <path>] [--session-restarter-module <path>] [--ssh-executable <path>] [--secret-resolver-module <path>] [--forgejo-secret-resolver-module <path>] [--credentials-directory <path>]
   conduit inspect --config <path> [--database <path>]
   conduit dashboard --config <path> [--database <path>] [--host <tailnet-address>] [--port <port>]`);
 }

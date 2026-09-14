@@ -98,12 +98,36 @@ export type WorkflowProviderName = "github" | "forgejo";
 /**
  * Action kinds supported by the portable runtime.
  */
-export type ActionKind = "record" | "workflow-dispatch";
+export type ActionKind = "record" | "workflow-dispatch" | "host-reconciliation";
 
 /**
  * Bounded string values sent as workflow-dispatch inputs.
  */
 export type WorkflowInputs = Readonly<Record<string, string>>;
+
+/**
+ * A managed host checkout that may be reconciled by a routed action.
+ */
+export interface HostTargetConfig {
+  /** Stable target identifier referenced by host-reconciliation actions. */
+  readonly id: string;
+  /** Forge provider that owns the canonical repository revision. */
+  readonly provider: WorkflowProviderName;
+  /** Canonical repository identity on the provider. */
+  readonly repository: string;
+  /** Absolute path to the persistent managed checkout. */
+  readonly checkoutPath: string;
+  /** Default branch name that must be checked out and fetched. */
+  readonly defaultBranch: string;
+  /** Remote name used to fetch the default branch. */
+  readonly remote: string;
+  /** Named public project operation used to warm the checkout. */
+  readonly warmupOperation: string;
+  /** Declared Herdr session associated with the project, if one exists. */
+  readonly herdrSession: string | undefined;
+  /** Named credential reference used only for provider reads, if required. */
+  readonly secretRef: string | undefined;
+}
 
 /**
  * A named secret reference. The value is resolved by deployment configuration, never by
@@ -254,6 +278,200 @@ export interface GitHubSourceProvider {
 }
 
 /**
+ * Request used to read one repository default-branch revision and its required checks.
+ */
+export interface RepositoryRevisionRequest {
+  /** Forge provider owning the repository. */
+  readonly provider: WorkflowProviderName;
+  /** Canonical repository identity. */
+  readonly repository: string;
+  /** Fully qualified branch ref requested from the provider. */
+  readonly ref: string;
+  /** Credential resolved only for this provider read, if required. */
+  readonly credential: string | undefined;
+}
+
+/**
+ * Normalized provider response for one exact repository revision.
+ */
+export interface RepositoryRevisionResponse {
+  /** Whether the requested remote branch was found. */
+  readonly status: "found" | "not-found";
+  /** Exact remote branch revision, or undefined when it was not found. */
+  readonly sha: string | undefined;
+  /** Required check names selected by the repository policy. */
+  readonly requiredChecks: readonly string[];
+  /** Check runs evaluated against the returned revision. */
+  readonly checkRuns: readonly GitHubCheckRun[];
+}
+
+/**
+ * Provider-neutral read boundary used to verify an approved managed-repository revision.
+ */
+export interface RepositoryRevisionProvider {
+  /**
+   * Read the requested branch head and its required checks.
+   *
+   * @param request Repository and runtime credential to inspect.
+   * @returns A normalized branch revision response.
+   */
+  getRevision(
+    request: RepositoryRevisionRequest,
+  ): Promise<RepositoryRevisionResponse>;
+}
+
+/**
+ * A durable process invocation used by the host reconciler's injected command seam.
+ */
+export interface ProcessInvocation {
+  /** Executable name or absolute path. */
+  readonly command: string;
+  /** Arguments passed without shell interpolation. */
+  readonly args: readonly string[];
+  /** Working directory for the process. */
+  readonly cwd: string;
+  /** Environment overrides, when the operation needs them. */
+  readonly env: Readonly<Record<string, string | undefined>> | undefined;
+}
+
+/**
+ * Captured result from one injected process invocation.
+ */
+export interface ProcessResult {
+  /** Process exit status. */
+  readonly exitCode: number;
+  /** Captured standard output. */
+  readonly stdout: string;
+  /** Captured standard error. */
+  readonly stderr: string;
+}
+
+/**
+ * Process boundary used by host reconciliation instead of embedding a shell.
+ */
+export interface ProcessRunner {
+  /**
+   * Run one process with argv and a fixed working directory.
+   *
+   * @param invocation Sanitized process invocation.
+   * @returns A captured result, synchronously or asynchronously.
+   */
+  run(invocation: ProcessInvocation): ProcessResult | Promise<ProcessResult>;
+}
+
+/**
+ * Filesystem probe used to detect an in-progress Git operation.
+ */
+export interface ReconciliationFileSystem {
+  /**
+   * Check whether a Git operation marker exists.
+   *
+   * @param path Absolute marker path returned by Git.
+   * @returns True when the marker exists.
+   */
+  exists(path: string): boolean;
+}
+
+/**
+ * Request passed to a configured public project operation before or during warm-up.
+ */
+export interface ProjectOperationRequest {
+  /** Target checkout and public-operation configuration. */
+  readonly target: HostTargetConfig;
+  /** Exact revision approved by the provider/check boundary. */
+  readonly approvedRevision: string;
+  /** Canonical event that routed this operation. */
+  readonly event: CanonicalEvent;
+}
+
+/**
+ * Result of the public project-operation active-work inspection.
+ */
+export interface ProjectOperationInspection {
+  /** Whether the project is idle or has conflicting active work. */
+  readonly status: "idle" | "busy";
+  /** Bounded operator explanation when the project is busy. */
+  readonly reason: string | undefined;
+}
+
+/**
+ * Result returned by a configured public project warm-up operation.
+ */
+export interface ProjectOperationResult {
+  /** Whether the warm-up completed successfully. */
+  readonly status: "succeeded" | "failed";
+  /** Bounded operation summary. */
+  readonly summary: string;
+  /** Structured bounded operation evidence. */
+  readonly evidence: JsonObject | undefined;
+}
+
+/**
+ * Public project-operation seam used to inspect active work and warm one managed checkout.
+ */
+export interface ProjectOperation {
+  /**
+   * Inspect whether warming this target would conflict with active work.
+   *
+   * @param request Target and approved revision context.
+   * @returns Idle or busy inspection evidence.
+   */
+  inspect(
+    request: ProjectOperationRequest,
+  ): ProjectOperationInspection | Promise<ProjectOperationInspection>;
+  /**
+   * Warm the already fast-forwarded checkout through the project's supported operation.
+   *
+   * @param request Target and approved revision context.
+   * @returns Operation result without any Conduit-specific internals.
+   */
+  warm(
+    request: ProjectOperationRequest,
+  ): ProjectOperationResult | Promise<ProjectOperationResult>;
+}
+
+/**
+ * Public request context for restarting one changed project's declared Herdr session.
+ */
+export interface ProjectSessionRestartRequest {
+  /** Target checkout and declared session configuration. */
+  readonly target: HostTargetConfig;
+  /** Exact revision approved by the provider/check boundary. */
+  readonly approvedRevision: string;
+  /** Canonical event that routed this operation. */
+  readonly event: CanonicalEvent;
+}
+
+/**
+ * Injected seam for restarting one changed project's Herdr user unit.
+ */
+export interface ProjectSessionRestarter {
+  /**
+   * Restart the target's declared session after warm-up and clean-state verification.
+   *
+   * @param request Target and approved revision context.
+   * @returns Bounded restart result.
+   */
+  restart(
+    request: ProjectSessionRestartRequest,
+  ): ProjectOperationResult | Promise<ProjectOperationResult>;
+}
+
+/**
+ * Durable stages reported by a host-reconciliation action.
+ */
+export type HostReconciliationStage =
+  | "revision-check"
+  | "preflight"
+  | "fetch"
+  | "fast-forward"
+  | "warm-up"
+  | "post-warm-verification"
+  | "restart"
+  | "unchanged"
+  | "complete";
+
+/**
  * Result of one source poll, including durable ingestion and health evidence.
  */
 export interface SourcePollResult {
@@ -364,6 +582,22 @@ export interface WorkflowDispatchActionConfig {
 }
 
 /**
+ * Configuration for a host-reconciliation action.
+ */
+export interface HostReconciliationActionConfig {
+  /** Stable action identifier. */
+  readonly id: string;
+  /** Host-reconciliation action kind. */
+  readonly kind: "host-reconciliation";
+  /** Human-readable label included in the bounded terminal outcome. */
+  readonly label: string;
+  /** Managed host target to reconcile. */
+  readonly targetId: string;
+  /** Maximum number of UTF-8 bytes retained for this action's outcome. */
+  readonly maxOutcomeBytes: number;
+}
+
+/**
  * Configuration for a GitHub workflow-dispatch action.
  *
  * This compatibility type narrows the shared action contract to the GitHub provider.
@@ -390,7 +624,10 @@ export type ForgejoWorkflowDispatchActionConfig = Omit<
 /**
  * Union of action configurations understood by the router and executors.
  */
-export type ActionConfig = RecordActionConfig | WorkflowDispatchActionConfig;
+export type ActionConfig =
+  | RecordActionConfig
+  | WorkflowDispatchActionConfig
+  | HostReconciliationActionConfig;
 
 /**
  * The normalized, versioned configuration consumed by the application.
@@ -404,6 +641,8 @@ export interface ConduitConfig {
   readonly secrets: readonly SecretConfig[];
   /** Configured event sources. */
   readonly sources: readonly SourceConfig[];
+  /** Managed host checkouts available to reconciliation actions. */
+  readonly targets: readonly HostTargetConfig[];
   /** Deterministic source-to-action routes. */
   readonly routes: readonly RouteConfig[];
   /** Configured action definitions. */

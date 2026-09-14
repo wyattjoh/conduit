@@ -10,6 +10,8 @@ import type {
   Clock,
   ConduitConfig,
   EventSnapshot,
+  HostReconciliationActionConfig,
+  HostTargetConfig,
   JsonObject,
   JsonValue,
   ObservationMode,
@@ -258,11 +260,54 @@ export interface DashboardWorkflowActionConfig {
 }
 
 /**
+ * Effective host-reconciliation action configuration projected for operators.
+ */
+export interface DashboardHostReconciliationActionConfig {
+  /** Stable action identifier. */
+  readonly id: string;
+  /** Action kind. */
+  readonly kind: "host-reconciliation";
+  /** Human-readable action label. */
+  readonly label: string;
+  /** Managed host target selected by the action. */
+  readonly targetId: string;
+  /** Named credential reference used by the target, or null. */
+  readonly secretRef: string | null;
+  /** Maximum retained outcome size. */
+  readonly maxOutcomeBytes: number;
+}
+
+/**
+ * Effective managed host target projected for operators.
+ */
+export interface DashboardHostTargetConfig {
+  /** Stable target identifier. */
+  readonly id: string;
+  /** Forge provider owning the repository. */
+  readonly provider: HostTargetConfig["provider"];
+  /** Canonical repository identity. */
+  readonly repository: string;
+  /** Absolute checkout path, redacted to its basename for the dashboard. */
+  readonly checkoutPath: string;
+  /** Default branch name. */
+  readonly defaultBranch: string;
+  /** Remote name used for fetch. */
+  readonly remote: string;
+  /** Public warm-up operation name. */
+  readonly warmupOperation: string;
+  /** Herdr session name, or null. */
+  readonly herdrSession: string | null;
+  /** Named credential reference, or null. */
+  readonly secretRef: string | null;
+}
+
+/**
  * Effective action configuration projected for operators.
  */
 export type DashboardActionConfig =
   | DashboardRecordActionConfig
-  | DashboardWorkflowActionConfig;
+  | DashboardWorkflowActionConfig
+  | DashboardHostReconciliationActionConfig;
 
 /**
  * A configured polling schedule derived from a source's observation policy.
@@ -283,9 +328,9 @@ export interface DashboardScheduleConfig {
 /**
  * Effective configuration exposed by the dashboard.
  *
- * Targets and agent templates are empty in the current phase because their authority layers have
- * not been implemented. Keeping the fields explicit prevents the client from confusing missing
- * data with an undisclosed value.
+ * Agent templates remain empty in the current phase because their authority layer has not been
+ * implemented. Keeping the fields explicit prevents the client from confusing missing data with
+ * an undisclosed value.
  */
 export interface DashboardEffectiveConfig {
   /** Configuration schema version. */
@@ -302,8 +347,8 @@ export interface DashboardEffectiveConfig {
   readonly actions: readonly DashboardActionConfig[];
   /** Poll schedules derived from current sources. */
   readonly schedules: readonly DashboardScheduleConfig[];
-  /** Host targets, not configured in the current phase. */
-  readonly targets: readonly JsonObject[];
+  /** Managed host targets configured for host reconciliation. */
+  readonly targets: readonly DashboardHostTargetConfig[];
   /** Agent templates, not configured in the current phase. */
   readonly templates: readonly JsonObject[];
 }
@@ -910,8 +955,30 @@ function projectConfiguration(config: ConduitConfig): DashboardEffectiveConfig {
         intervalMs: source.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
         enabled: true as const,
       })),
-    targets: [],
+    targets: config.targets.map(projectTargetConfig),
     templates: [],
+  };
+}
+
+function projectTargetConfig(
+  target: HostTargetConfig,
+): DashboardHostTargetConfig {
+  const pathParts = target.checkoutPath.split(/[\\/]/u);
+  const checkoutName = pathParts[pathParts.length - 1] ?? "checkout";
+  return {
+    id: safeString(target.id),
+    provider: target.provider,
+    repository: safeString(target.repository),
+    checkoutPath: `[redacted]/${safeString(checkoutName)}`,
+    defaultBranch: safeString(target.defaultBranch),
+    remote: safeString(target.remote),
+    warmupOperation: safeString(target.warmupOperation),
+    herdrSession:
+      target.herdrSession === undefined
+        ? null
+        : safeString(target.herdrSession),
+    secretRef:
+      target.secretRef === undefined ? null : safeString(target.secretRef),
   };
 }
 
@@ -962,6 +1029,18 @@ function projectActionConfig(action: ActionConfig): DashboardActionConfig {
       secretRef:
         record.secretRef === undefined ? null : safeString(record.secretRef),
       maxOutcomeBytes: record.maxOutcomeBytes,
+    };
+  }
+
+  if (action.kind === "host-reconciliation") {
+    const reconciliation = action satisfies HostReconciliationActionConfig;
+    return {
+      id: safeString(reconciliation.id),
+      kind: reconciliation.kind,
+      label: safeString(reconciliation.label),
+      targetId: safeString(reconciliation.targetId),
+      secretRef: null,
+      maxOutcomeBytes: reconciliation.maxOutcomeBytes,
     };
   }
 

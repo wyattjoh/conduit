@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import type {
+  ActionAttemptSnapshot,
+  ActionAttemptStatus,
   ActionConfig,
+  ActionCorrelation,
   ActionExecutionResult,
   ActionExternalEffect,
   ActionOutcome,
@@ -15,6 +18,7 @@ import type {
   EventSnapshot,
   IngestionResult,
   JsonObject,
+  ObservationMode,
   PlannedAction,
   ReceiptSnapshot,
   SourceCursor,
@@ -23,9 +27,11 @@ import type {
   SourceReceipt,
 } from "./types.ts";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const RUNTIME_LEASE_NAME = "conduit-process";
 const RUNTIME_LEASE_DURATION_MS = 30_000;
+const DEFAULT_RECOVERY_MAX_ATTEMPTS = 3;
+const DEFAULT_RECOVERY_MAX_OUTCOME_BYTES = 4_096;
 
 type SqlRow = Record<string, unknown>;
 type RunMetadata = { readonly changes: number };
@@ -107,6 +113,7 @@ export class EventLedger {
    * @param plans Action plans routed from the canonical event.
    * @param receivedAt Local receipt timestamp.
    * @param sourceCursor Poll cursor to persist with the receipt, or undefined for non-polling input.
+   * @param observationMode Observation path that produced the receipt.
    * @returns Insert and deduplication details visible to the application.
    */
   recordReceiptAndPlans(
@@ -115,7 +122,9 @@ export class EventLedger {
     plans: readonly PlannedAction[],
     receivedAt: Date,
     sourceCursor: SourceCursor | undefined = undefined,
+    observationMode: ObservationMode = "synthetic",
   ): IngestionResult {
+    validateObservationMode(observationMode);
     this.touchRuntimeLease(receivedAt);
     const receivedAtIso = toIso(receivedAt);
     let receiptAccepted = false;
@@ -133,10 +142,11 @@ export class EventLedger {
           ref,
           sha,
           state,
+          observation_mode,
           observed_at,
           payload_json,
           received_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           receipt.receiptId,
           receipt.deliveryId ?? null,
@@ -146,6 +156,7 @@ export class EventLedger {
           receipt.ref,
           receipt.sha,
           receipt.state,
+          observationMode,
           receipt.observedAt,
           receipt.payload === undefined
             ? null
@@ -222,6 +233,7 @@ export class EventLedger {
           sha: authoritativeEvent.sha,
           state: authoritativeEvent.state,
           actionId: plan.action.id,
+          routeIds: plan.routeIds ?? routeIdsFromInput(plan.input),
         } satisfies JsonObject;
         const planResult = this.database.run(
           `INSERT OR IGNORE INTO action_plans (
@@ -344,17 +356,32 @@ export class EventLedger {
   }
 
   /**
-   * Requeue actions whose execution leases expired before completion.
+   * Recover actions whose execution leases expired before completion.
+   *
+   * Expired attempts below the retry limit are requeued. An expired attempt that consumed the
+   * final permitted attempt blocks its plan with bounded durable evidence instead of creating an
+   * unbounded retry loop.
    *
    * @param now Current time used to compare lease expiration.
-   * @returns Number of action plans made eligible again.
+   * @param maxAttempts Maximum attempts permitted for one action plan.
+   * @param maxOutcomeBytes Maximum UTF-8 bytes retained for recovery evidence.
+   * @returns Number of expired attempts recovered.
    */
-  recoverExpiredLeases(now: Date): number {
+  recoverExpiredLeases(
+    now: Date,
+    maxAttempts = DEFAULT_RECOVERY_MAX_ATTEMPTS,
+    maxOutcomeBytes = DEFAULT_RECOVERY_MAX_OUTCOME_BYTES,
+  ): number {
+    validateRecoveryLimits(maxAttempts, maxOutcomeBytes);
     this.touchRuntimeLease(now);
     let recovered = 0;
     const nowIso = toIso(now);
     const transaction = this.database.transaction(() => {
-      recovered = this.recoverExpiredLeasesUnsafe(nowIso);
+      recovered = this.recoverExpiredLeasesUnsafe(
+        nowIso,
+        maxAttempts,
+        maxOutcomeBytes,
+      );
     });
     transaction();
     return recovered;
@@ -365,12 +392,17 @@ export class EventLedger {
    *
    * @param now Current time for lease and availability comparisons.
    * @param leaseDurationMs Duration of the new lease in milliseconds.
+   * @param maxAttempts Maximum attempts permitted for one action plan.
+   * @param maxOutcomeBytes Maximum UTF-8 bytes retained for recovery evidence.
    * @returns A leased action, or undefined when no action is ready.
    */
   claimNextAction(
     now: Date,
     leaseDurationMs: number,
+    maxAttempts = DEFAULT_RECOVERY_MAX_ATTEMPTS,
+    maxOutcomeBytes = DEFAULT_RECOVERY_MAX_OUTCOME_BYTES,
   ): ClaimedAction | undefined {
+    validateRecoveryLimits(maxAttempts, maxOutcomeBytes);
     this.touchRuntimeLease(now);
     if (!Number.isSafeInteger(leaseDurationMs) || leaseDurationMs < 1) {
       throw new RangeError("leaseDurationMs must be a positive safe integer");
@@ -379,7 +411,7 @@ export class EventLedger {
     const nowIso = toIso(now);
     let claimed: ClaimedAction | undefined;
     const transaction = this.database.transaction(() => {
-      this.recoverExpiredLeasesUnsafe(nowIso);
+      this.recoverExpiredLeasesUnsafe(nowIso, maxAttempts, maxOutcomeBytes);
       const row = this.database
         .query(
           `SELECT
@@ -423,6 +455,8 @@ export class EventLedger {
         row,
         "previous_outcome_json",
       );
+      const input = parseJson<JsonObject>(row, "input_json");
+      const routeIds = routeIdsFromInput(input);
 
       this.database.run(
         `UPDATE action_plans
@@ -453,7 +487,8 @@ export class EventLedger {
         leaseId,
         event: parseJson<CanonicalEvent>(row, "event_json"),
         action: parseJson<ActionConfig>(row, "action_json"),
-        input: parseJson<JsonObject>(row, "input_json"),
+        routeIds,
+        input,
         startedAt: nowIso,
         recovery:
           previousExternalEffect !== undefined &&
@@ -521,6 +556,7 @@ export class EventLedger {
     const finishedAtIso = toIso(finishedAt);
     const externalEffect = normalizedExternalEffect(result);
     const outcome = boundOutcome(
+      claim,
       result,
       finishedAtIso,
       maxOutcomeBytes,
@@ -631,6 +667,7 @@ export class EventLedger {
            ref,
            sha,
            state,
+           observation_mode,
            observed_at,
            payload_json,
            received_at
@@ -647,6 +684,7 @@ export class EventLedger {
       ref: stringColumn(row, "ref"),
       sha: stringColumn(row, "sha"),
       state: stringColumn(row, "state") as SourceReceipt["state"],
+      observationMode: observationModeColumn(row, "observation_mode"),
       observedAt: stringColumn(row, "observed_at"),
       payload: nullableJsonObject(row, "payload_json"),
       receivedAt: stringColumn(row, "received_at"),
@@ -673,11 +711,11 @@ export class EventLedger {
            first_observed_at,
            created_at,
            (SELECT COUNT(*) FROM source_receipts AS receipts
-            WHERE receipts.provider = canonical_events.provider
+            WHERE receipts.source_id = canonical_events.source_id
+              AND receipts.provider = canonical_events.provider
               AND receipts.repository = canonical_events.repository
               AND receipts.ref = canonical_events.ref
-              AND receipts.sha = canonical_events.sha
-              AND receipts.state = canonical_events.state) AS receipt_count
+              AND receipts.sha = canonical_events.sha) AS receipt_count
          FROM canonical_events
          ORDER BY created_at ASC, event_key ASC`,
       )
@@ -703,6 +741,7 @@ export class EventLedger {
            config_revision,
            status,
            attempts,
+           input_json,
            available_at,
            lease_id,
            lease_expires_at,
@@ -722,9 +761,11 @@ export class EventLedger {
       planId: stringColumn(row, "plan_id"),
       eventKey: stringColumn(row, "event_key"),
       actionId: stringColumn(row, "action_id"),
+      routeIds: routeIdsFromInput(parseJson<JsonObject>(row, "input_json")),
       configRevision: stringColumn(row, "config_revision"),
       status: stringColumn(row, "status") as ActionPlanStatus,
       attempts: numberColumn(row, "attempts"),
+      attemptHistory: this.listAttemptsForPlan(stringColumn(row, "plan_id")),
       availableAt: stringColumn(row, "available_at"),
       leaseId: nullableStringColumn(row, "lease_id"),
       leaseExpiresAt: nullableStringColumn(row, "lease_expires_at"),
@@ -732,6 +773,39 @@ export class EventLedger {
       outcome: nullableJson<ActionOutcome>(row, "outcome_json"),
       createdAt: stringColumn(row, "created_at"),
       updatedAt: stringColumn(row, "updated_at"),
+    }));
+  }
+
+  private listAttemptsForPlan(
+    planId: string,
+  ): readonly ActionAttemptSnapshot[] {
+    const rows = this.database
+      .query(
+        `SELECT
+           attempt_id,
+           plan_id,
+           attempt_number,
+           lease_id,
+           status,
+           external_effect,
+           started_at,
+           finished_at,
+           outcome_json
+         FROM action_attempts
+         WHERE plan_id = ?
+         ORDER BY attempt_number ASC`,
+      )
+      .all(planId) as SqlRow[];
+    return rows.map((row) => ({
+      attemptId: stringColumn(row, "attempt_id"),
+      planId: stringColumn(row, "plan_id"),
+      attemptNumber: numberColumn(row, "attempt_number"),
+      leaseId: stringColumn(row, "lease_id"),
+      status: stringColumn(row, "status") as ActionAttemptStatus,
+      externalEffect: externalEffectColumn(row, "external_effect"),
+      startedAt: stringColumn(row, "started_at"),
+      finishedAt: nullableStringColumn(row, "finished_at"),
+      outcome: nullableJson<ActionOutcome>(row, "outcome_json"),
     }));
   }
 
@@ -914,6 +988,14 @@ export class EventLedger {
           `);
           this.database.exec(`PRAGMA user_version = ${version}`);
         }
+        if (version === 5) {
+          this.database.exec(`
+            ALTER TABLE source_receipts
+            ADD COLUMN observation_mode TEXT NOT NULL DEFAULT 'synthetic'
+              CHECK (observation_mode IN ('synthetic', 'poll', 'webhook'));
+          `);
+          this.database.exec(`PRAGMA user_version = ${version}`);
+        }
       }
     });
     transaction();
@@ -963,28 +1045,65 @@ export class EventLedger {
     );
   }
 
-  private recoverExpiredLeasesUnsafe(nowIso: string): number {
-    const expiredAttempts = this.database.run(
-      `UPDATE action_attempts
-       SET status = 'expired', finished_at = ?, error_message = 'execution lease expired'
-       WHERE status = 'running'
-         AND attempt_id IN (
-           SELECT attempt_id
-           FROM action_attempts AS attempts
-           JOIN action_plans AS plans ON plans.plan_id = attempts.plan_id
-           WHERE attempts.status = 'running'
-             AND plans.status = 'running'
-             AND plans.lease_expires_at <= ?
-         )`,
-      [nowIso, nowIso],
-    ) as RunMetadata;
-    this.database.run(
-      `UPDATE action_plans
-       SET status = 'queued', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
-       WHERE status = 'running' AND lease_expires_at <= ?`,
-      [nowIso, nowIso],
-    );
-    return expiredAttempts.changes;
+  private recoverExpiredLeasesUnsafe(
+    nowIso: string,
+    maxAttempts: number,
+    maxOutcomeBytes: number,
+  ): number {
+    const expiredAttempts = this.database
+      .query(
+        `SELECT
+           attempts.attempt_id,
+           attempts.plan_id,
+           attempts.attempt_number,
+           attempts.lease_id,
+           attempts.started_at,
+           plans.config_revision,
+           plans.event_json,
+           plans.action_json,
+           plans.input_json
+         FROM action_attempts AS attempts
+         JOIN action_plans AS plans ON plans.plan_id = attempts.plan_id
+         WHERE attempts.status = 'running'
+           AND plans.status = 'running'
+           AND plans.lease_expires_at <= ?
+         ORDER BY attempts.attempt_number ASC, attempts.attempt_id ASC`,
+      )
+      .all(nowIso) as SqlRow[];
+
+    for (const row of expiredAttempts) {
+      const attemptId = stringColumn(row, "attempt_id");
+      const planId = stringColumn(row, "plan_id");
+      const attemptNumber = numberColumn(row, "attempt_number");
+      const outcome = expiredAttemptOutcome(row, nowIso, maxOutcomeBytes);
+      const outcomeJson = JSON.stringify(outcome);
+      this.database.run(
+        `UPDATE action_attempts
+         SET status = 'expired', finished_at = ?, outcome_json = ?,
+             error_message = 'execution lease expired'
+         WHERE attempt_id = ? AND status = 'running'`,
+        [nowIso, outcomeJson, attemptId],
+      );
+
+      if (attemptNumber >= maxAttempts) {
+        this.database.run(
+          `UPDATE action_plans
+           SET status = 'blocked', lease_id = NULL, lease_expires_at = NULL,
+               outcome_json = ?, updated_at = ?
+           WHERE plan_id = ? AND status = 'running'`,
+          [outcomeJson, nowIso, planId],
+        );
+        continue;
+      }
+
+      this.database.run(
+        `UPDATE action_plans
+         SET status = 'queued', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE plan_id = ? AND status = 'running'`,
+        [nowIso, planId],
+      );
+    }
+    return expiredAttempts.length;
   }
 }
 
@@ -1012,17 +1131,62 @@ function validateExecutionLimits(
   retryBaseDelayMs: number,
   maxOutcomeBytes: number,
 ): void {
-  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
-    throw new RangeError("maxAttempts must be a positive safe integer");
-  }
+  validateRecoveryLimits(maxAttempts, maxOutcomeBytes);
   if (!Number.isSafeInteger(retryBaseDelayMs) || retryBaseDelayMs < 0) {
     throw new RangeError(
       "retryBaseDelayMs must be a non-negative safe integer",
     );
   }
+}
+
+function validateRecoveryLimits(
+  maxAttempts: number,
+  maxOutcomeBytes: number,
+): void {
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new RangeError("maxAttempts must be a positive safe integer");
+  }
   if (!Number.isSafeInteger(maxOutcomeBytes) || maxOutcomeBytes < 128) {
     throw new RangeError("maxOutcomeBytes must be at least 128 bytes");
   }
+}
+
+function expiredAttemptOutcome(
+  row: SqlRow,
+  finishedAt: string,
+  maxOutcomeBytes: number,
+): ActionOutcome {
+  const input = parseJson<JsonObject>(row, "input_json");
+  const action = parseJson<ActionConfig>(row, "action_json");
+  const claim = {
+    planId: stringColumn(row, "plan_id"),
+    configRevision: stringColumn(row, "config_revision"),
+    attemptId: stringColumn(row, "attempt_id"),
+    leaseId: stringColumn(row, "lease_id"),
+    event: parseJson<CanonicalEvent>(row, "event_json"),
+    action,
+    routeIds: routeIdsFromInput(input),
+    input,
+    startedAt: stringColumn(row, "started_at"),
+    recovery: true,
+    previousOutcome: undefined,
+  } satisfies ClaimedAction;
+  return boundOutcome(
+    claim,
+    {
+      status: "blocked",
+      summary: "Execution lease expired",
+      evidence: {
+        reason: "execution-lease-expired",
+        attemptNumber: numberColumn(row, "attempt_number"),
+      },
+      externalId: undefined,
+      externalEffect: "unknown",
+    },
+    finishedAt,
+    Math.min(maxOutcomeBytes, action.maxOutcomeBytes),
+    "unknown",
+  );
 }
 
 function normalizedExternalEffect(
@@ -1039,20 +1203,31 @@ function normalizedExternalEffect(
 }
 
 function boundOutcome(
+  claim: ClaimedAction,
   result: ActionExecutionResult,
   finishedAt: string,
   maxOutcomeBytes: number,
   externalEffect: ActionExternalEffect,
 ): PersistedOutcome {
+  const correlation: ActionCorrelation = {
+    receiptId: claim.event.firstReceiptId,
+    eventKey: claim.event.eventKey,
+    routeIds: claim.routeIds ?? routeIdsFromInput(claim.input),
+    actionId: claim.action.id,
+    planId: claim.planId,
+    attemptId: claim.attemptId,
+  };
   const complete = (
     summary: string,
     evidence: JsonObject | undefined,
     externalId: string | undefined,
+    includeCorrelation = true,
   ) =>
     ({
       status: result.status,
       summary,
       evidence,
+      correlation: includeCorrelation ? correlation : undefined,
       externalId,
       externalEffect,
       finishedAt,
@@ -1073,6 +1248,11 @@ function boundOutcome(
     return outcome;
   }
 
+  outcome = complete(result.summary, undefined, undefined, false);
+  if (byteLength(JSON.stringify(outcome)) <= maxOutcomeBytes) {
+    return outcome;
+  }
+
   let low = 0;
   let high = Array.from(result.summary).length;
   while (low < high) {
@@ -1081,6 +1261,7 @@ function boundOutcome(
       Array.from(result.summary).slice(0, middle).join(""),
       undefined,
       undefined,
+      false,
     );
     if (byteLength(JSON.stringify(candidate)) <= maxOutcomeBytes) {
       low = middle;
@@ -1092,6 +1273,7 @@ function boundOutcome(
     Array.from(result.summary).slice(0, low).join(""),
     undefined,
     undefined,
+    false,
   );
 }
 
@@ -1192,6 +1374,17 @@ function numberColumn(row: SqlRow, column: string): number {
   return value;
 }
 
+function externalEffectColumn(
+  row: SqlRow,
+  column: string,
+): ActionExternalEffect {
+  const effect = nullableExternalEffect(row, column);
+  if (effect === undefined) {
+    throw new Error(`Expected external-effect column ${column}`);
+  }
+  return effect;
+}
+
 function nullableExternalEffect(
   row: SqlRow,
   column: string,
@@ -1224,4 +1417,28 @@ function nullableJsonObject(
   column: string,
 ): JsonObject | undefined {
   return nullableJson<JsonObject>(row, column);
+}
+
+function observationModeColumn(row: SqlRow, column: string): ObservationMode {
+  const value = stringColumn(row, column);
+  if (value === "synthetic" || value === "poll" || value === "webhook") {
+    return value;
+  }
+  throw new Error(`Expected observation-mode column ${column}`);
+}
+
+function validateObservationMode(value: ObservationMode): void {
+  if (value !== "synthetic" && value !== "poll" && value !== "webhook") {
+    throw new RangeError("observationMode must be synthetic, poll, or webhook");
+  }
+}
+
+function routeIdsFromInput(input: JsonObject): readonly string[] {
+  const value = input.routeIds;
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter(
+    (routeId): routeId is string => typeof routeId === "string",
+  );
 }

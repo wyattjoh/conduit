@@ -184,6 +184,7 @@ function makeOptions(
     githubProvider,
     githubWorkflowProvider: undefined,
     forgejoWorkflowProvider: undefined,
+    leaseTimer: undefined,
     secretResolver: undefined,
     forgejoSecretResolver: undefined,
     acquireProcessLease: true,
@@ -1349,7 +1350,56 @@ describe("durable routed actions", () => {
     expect(snapshot.events).toHaveLength(1);
     expect(snapshot.actions[0]?.attempts).toBe(2);
     expect(snapshot.actions[0]?.status).toBe("succeeded");
+    expect(
+      snapshot.actions[0]?.attemptHistory.map((attempt) => attempt.status),
+    ).toEqual(["expired", "succeeded"]);
+    expect(snapshot.actions[0]?.attemptHistory[0]?.externalEffect).toBe(
+      "unknown",
+    );
     expect(claim?.leaseId).toBeTruthy();
+
+    restartedApplication.close();
+  });
+
+  test("blocks an exhausted expired lease instead of retrying after restart", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    let now = new Date("2026-09-13T12:00:00.000Z");
+    const firstApplication = new ConduitApplication(makeConfig(), {
+      ...makeOptions(
+        databasePath,
+        new RecordingActionExecutor(),
+        () => now,
+        50,
+      ),
+      maxAttempts: 1,
+    });
+
+    firstApplication.ingestReceipt(makeReceipt("receipt-exhausted"));
+    expect(firstApplication.claimNextAction()).toBeDefined();
+    firstApplication.close();
+
+    now = new Date("2026-09-13T12:01:00.000Z");
+    const restartedApplication = new ConduitApplication(makeConfig(), {
+      ...makeOptions(
+        databasePath,
+        new RecordingActionExecutor(),
+        () => now,
+        50,
+      ),
+      maxAttempts: 1,
+    });
+
+    const snapshot = restartedApplication.inspect();
+    const action = snapshot.actions[0];
+    expect(action?.status).toBe("blocked");
+    expect(action?.attempts).toBe(1);
+    expect(action?.attemptHistory).toHaveLength(1);
+    expect(action?.attemptHistory[0]?.status).toBe("expired");
+    expect(action?.outcome?.evidence).toEqual({
+      attemptNumber: 1,
+      reason: "execution-lease-expired",
+    });
+    expect(await restartedApplication.runPendingActions()).toEqual([]);
 
     restartedApplication.close();
   });

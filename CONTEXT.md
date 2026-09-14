@@ -10,7 +10,7 @@ An **observation** is a provider-specific statement about a revision. It may arr
 
 ## Receipt
 
-A **receipt** is the durable record of one observation delivery. Receipt identity belongs to the delivery mechanism and remains distinct from the revision identity. Cloudflare relay receipts use an ordered mailbox cursor and retain no raw body or sensitive header; Conduit persists them through the same local receipt seam as poll observations. Poll receipts and source cursors are committed together with any resulting canonical event and action plans.
+A **receipt** is the durable record of one observation delivery. Receipt identity belongs to the delivery mechanism and remains distinct from the revision identity. Cloudflare relay receipts use an ordered mailbox cursor and retain no raw body or sensitive header; Conduit persists them through the same local receipt seam as poll observations, recording whether each receipt arrived through `webhook`, `poll`, or `synthetic`. Poll receipts and source cursors are committed together with any resulting canonical event and action plans.
 
 ## Source cursor
 
@@ -30,14 +30,14 @@ A **route** is a declarative rule that selects actions when a receipt matches a 
 
 ## Action plan
 
-An **action plan** is the durable intention to execute one configured action for one canonical event. Its identity is stable across repeated observations. A provider-neutral workflow-dispatch plan snapshots its target forge, repository, workflow, ref, and bounded string inputs while retaining only a named secret reference.
+An **action plan** is the durable intention to execute one configured action for one canonical event. Its identity is stable across repeated observations and records the route identifiers that selected it. A provider-neutral workflow-dispatch plan snapshots its target forge, repository, workflow, ref, and bounded string inputs while retaining only a named secret reference.
 
 ## Attempt
 
-An **attempt** is one leased execution of an action plan. The SQLite ledger also grants one writer-process lease, and active action leases are renewed while external work is in flight. Attempts record ownership and expiration separately from the action plan's terminal result. An attempt also records whether its provider-side effect is `not-sent`, `sent`, or `unknown`; an expired or uncertain attempt must be reconciled before another workflow dispatch on either forge.
+An **attempt** is one leased execution of an action plan. The SQLite ledger also grants one writer-process lease, and active action leases are renewed while external work is in flight. Attempts record ownership and expiration separately from the action plan's terminal result, and their bounded history remains visible after restart. An attempt also records whether its provider-side effect is `not-sent`, `sent`, or `unknown`; an expired or uncertain attempt must be reconciled before another workflow dispatch on either forge. Terminal outcomes carry bounded correlation identifiers for the first receipt, canonical event, route set, action, attempt, and provider run when available.
 
 ## Outcome
 
 An **outcome** is the bounded evidence returned by an action executor. It explains whether the action succeeded, failed, or became blocked, and may include a provider run identity without including credentials. Workflow dispatch credentials are resolved only at execution time by the selected forge-scoped resolver.
 
-A **relay mailbox** is the Cloudflare Durable Object queue between GitHub webhook delivery and Conduit. The public `src/relay.ts` facade separates shared relay contracts/validation, mailbox storage, signed Worker request handling, and HTTPS client transport. Signed webhook requests are normalized into bounded receipts, partitioned by repository/ref, ordered by a monotonic per-partition cursor, retained for an explicit period, and cumulatively acknowledged only after Conduit has committed the corresponding local receipts. Mailbox pages must preserve ordered sequences and may advance only to the last receipt actually returned; an empty page keeps its supplied cursor. `replay=true` reads retained receipts without changing acknowledgment state.
+A **relay mailbox** is the Cloudflare Durable Object queue between GitHub webhook delivery and Conduit. The public `src/relay.ts` facade separates shared relay contracts/validation, mailbox storage, signed Worker request handling, and HTTPS client transport. Signed webhook requests are normalized into bounded receipts, partitioned by repository/ref, ordered by a monotonic per-partition cursor, retained for an explicit period, and cumulatively acknowledged only after Conduit has committed the corresponding local receipts. Newly accepted local relay receipts trigger one forced exact-check poll through the existing source queue; replay reads are observational, are ingested idempotently, and never advance acknowledgment; replays do not trigger another poll. Mailbox pages must preserve ordered sequences and may advance only to the last receipt actually returned; an empty page keeps its supplied cursor. `replay=true` reads retained receipts without changing acknowledgment state.

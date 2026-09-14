@@ -37,27 +37,7 @@ export function routeReceipt(
   config: ConduitConfig,
   receipt: SourceReceipt,
 ): readonly ActionConfig[] {
-  const actionById = new Map(
-    config.actions.map((action) => [action.id, action]),
-  );
-  const selected = new Map<string, ActionConfig>();
-
-  for (const route of config.routes) {
-    if (
-      route.sourceId !== receipt.sourceId ||
-      !matchesPredicate(route.predicate, receipt)
-    ) {
-      continue;
-    }
-    for (const actionId of route.actionIds) {
-      const action = actionById.get(actionId);
-      if (action !== undefined) {
-        selected.set(action.id, action);
-      }
-    }
-  }
-
-  return [...selected.values()];
+  return routedActions(config, receipt).map(({ action }) => action);
 }
 
 /**
@@ -92,12 +72,12 @@ export function planReceipt(
     firstObservedAt: receipt.observedAt,
     createdAt: createdAt.toISOString(),
   };
-  const actions = routeReceipt(config, receipt);
-  const plans = actions.map((action) => ({
+  const plans = routedActions(config, receipt).map(({ action, routeIds }) => ({
     planId: actionPlanId(event.eventKey, action.id, config.revision),
     configRevision: config.revision,
     event,
     action,
+    routeIds,
     input: {
       eventKey: event.eventKey,
       sourceId: event.sourceId,
@@ -107,6 +87,7 @@ export function planReceipt(
       sha: event.sha,
       state: event.state,
       actionId: action.id,
+      routeIds,
       ...(action.kind === "workflow-dispatch"
         ? { workflowInputs: action.inputs }
         : {}),
@@ -132,6 +113,47 @@ export function actionPlanId(
   return createHash("sha256")
     .update(`${eventKey}\u0000${actionId}\u0000${configRevision}`)
     .digest("hex");
+}
+
+function routedActions(
+  config: ConduitConfig,
+  receipt: SourceReceipt,
+): readonly {
+  readonly action: ActionConfig;
+  readonly routeIds: readonly string[];
+}[] {
+  const actionById = new Map(
+    config.actions.map((action) => [action.id, action]),
+  );
+  const selected = new Map<
+    string,
+    { readonly action: ActionConfig; readonly routeIds: string[] }
+  >();
+
+  for (const route of config.routes) {
+    if (
+      route.sourceId !== receipt.sourceId ||
+      !matchesPredicate(route.predicate, receipt)
+    ) {
+      continue;
+    }
+    for (const actionId of route.actionIds) {
+      const action = actionById.get(actionId);
+      if (action === undefined) {
+        continue;
+      }
+      const current = selected.get(action.id);
+      if (current === undefined) {
+        selected.set(action.id, { action, routeIds: [route.id] });
+        continue;
+      }
+      if (!current.routeIds.includes(route.id)) {
+        current.routeIds.push(route.id);
+      }
+    }
+  }
+
+  return [...selected.values()];
 }
 
 function matchesPredicate(

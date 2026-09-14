@@ -71,6 +71,8 @@ export interface ConduitApplicationOptions {
   readonly forgejoSecretResolver: SecretResolver | undefined;
   /** Injectable current-time function, or undefined for the system clock. */
   readonly now: Clock | undefined;
+  /** Scheduler used for action lease heartbeats, or undefined for the process timer. */
+  readonly leaseTimer: PollTimer | undefined;
   /** Lease duration in milliseconds, or undefined for the bootstrap default. */
   readonly leaseDurationMs: number | undefined;
   /** Maximum attempts for failed actions, or undefined for the bootstrap default. */
@@ -101,6 +103,7 @@ export function defaultApplicationOptions(
     secretResolver: undefined,
     forgejoSecretResolver: undefined,
     now: undefined,
+    leaseTimer: undefined,
     leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
     retryBaseDelayMs: DEFAULT_RETRY_BASE_DELAY_MS,
@@ -242,6 +245,8 @@ export interface RelayBatchIngestionResult {
   readonly hasMore: boolean;
   /** Whether the page was acknowledged after all local writes completed. */
   readonly acknowledged: boolean;
+  /** Immediate exact-check poll triggered by newly accepted webhook receipts, if available. */
+  readonly poll: SourcePollResult | undefined;
   /** Durable local result for every receipt in this page. */
   readonly receipts: readonly RelayReceiptIngestion[];
 }
@@ -255,6 +260,7 @@ export class ConduitApplication {
   private readonly executor: ActionExecutor;
   private readonly githubProvider: GitHubSourceProvider | undefined;
   private readonly now: Clock;
+  private readonly leaseTimer: PollTimer;
   private readonly leaseDurationMs: number;
   private readonly maxAttempts: number;
   private readonly retryBaseDelayMs: number;
@@ -291,7 +297,37 @@ export class ConduitApplication {
     }
 
     const now = options.now ?? (() => new Date());
+    const leaseDurationMs = positiveIntegerOrDefault(
+      options.leaseDurationMs,
+      DEFAULT_LEASE_DURATION_MS,
+      "leaseDurationMs",
+    );
+    const maxAttempts = positiveIntegerOrDefault(
+      options.maxAttempts,
+      DEFAULT_MAX_ATTEMPTS,
+      "maxAttempts",
+    );
+    const retryBaseDelayMs = nonNegativeIntegerOrDefault(
+      options.retryBaseDelayMs,
+      DEFAULT_RETRY_BASE_DELAY_MS,
+      "retryBaseDelayMs",
+    );
+    const maxOutcomeBytes = positiveIntegerOrDefault(
+      options.maxOutcomeBytes,
+      DEFAULT_MAX_OUTCOME_BYTES,
+      "maxOutcomeBytes",
+    );
+    if (maxOutcomeBytes < 128) {
+      throw new RangeError("maxOutcomeBytes must be at least 128 bytes");
+    }
+
     this.config = config;
+    this.now = now;
+    this.leaseTimer = options.leaseTimer ?? systemPollTimer;
+    this.leaseDurationMs = leaseDurationMs;
+    this.maxAttempts = maxAttempts;
+    this.retryBaseDelayMs = retryBaseDelayMs;
+    this.maxOutcomeBytes = maxOutcomeBytes;
     this.ledger = new EventLedger(
       options.databasePath,
       now,
@@ -306,29 +342,12 @@ export class ConduitApplication {
         options.forgejoSecretResolver,
       );
     this.githubProvider = options.githubProvider;
-    this.now = now;
-    this.leaseDurationMs = positiveIntegerOrDefault(
-      options.leaseDurationMs,
-      DEFAULT_LEASE_DURATION_MS,
-      "leaseDurationMs",
-    );
-    this.maxAttempts = positiveIntegerOrDefault(
-      options.maxAttempts,
-      DEFAULT_MAX_ATTEMPTS,
-      "maxAttempts",
-    );
-    this.retryBaseDelayMs = nonNegativeIntegerOrDefault(
-      options.retryBaseDelayMs,
-      DEFAULT_RETRY_BASE_DELAY_MS,
-      "retryBaseDelayMs",
-    );
-    this.maxOutcomeBytes = positiveIntegerOrDefault(
-      options.maxOutcomeBytes,
-      DEFAULT_MAX_OUTCOME_BYTES,
-      "maxOutcomeBytes",
-    );
-    if (this.maxOutcomeBytes < 128) {
-      throw new RangeError("maxOutcomeBytes must be at least 128 bytes");
+    if (options.acquireProcessLease ?? true) {
+      this.ledger.recoverExpiredLeases(
+        this.currentTime(),
+        this.maxAttempts,
+        this.maxOutcomeBytes,
+      );
     }
   }
 
@@ -362,7 +381,7 @@ export class ConduitApplication {
    *
    * If local source validation or persistence fails, acknowledgment is not attempted. Replaying a
    * previously acknowledged page is safe because the existing ledger receipt boundary is
-   * idempotent.
+   * idempotent; replay pages are never acknowledged by this method.
    *
    * @param sourceId Configured GitHub source receiving the relay observations.
    * @param client Authenticated ordered-mailbox client.
@@ -401,19 +420,28 @@ export class ConduitApplication {
 
     let acknowledged = false;
     const lastReceipt = batch.receipts[batch.receipts.length - 1];
-    if (lastReceipt !== undefined) {
+    if (lastReceipt !== undefined && !request.replay) {
       await client.acknowledge({
         partition,
         cursor: String(lastReceipt.sequence),
       });
       acknowledged = true;
     }
+
+    const acceptedWebhook = receipts.some(
+      ({ ingestion }) => ingestion.receiptAccepted,
+    );
+    const poll =
+      acceptedWebhook && this.githubProvider !== undefined
+        ? await this.pollGitHubSourceWithOptions(sourceId, true)
+        : undefined;
     return {
       sourceId,
       cursor: batch.cursor,
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       acknowledged,
+      poll,
       receipts,
     };
   }
@@ -433,6 +461,13 @@ export class ConduitApplication {
    * @throws SourcePollValidationError when the source or provider boundary is unavailable.
    */
   async pollGitHubSource(sourceId: string): Promise<SourcePollResult> {
+    return this.pollGitHubSourceWithOptions(sourceId, false);
+  }
+
+  private async pollGitHubSourceWithOptions(
+    sourceId: string,
+    force: boolean,
+  ): Promise<SourcePollResult> {
     const source = this.config.sources.find(
       (candidate) => candidate.id === sourceId,
     );
@@ -465,16 +500,17 @@ export class ConduitApplication {
       throw new SourcePollValidationError(validationIssues);
     }
 
-    return this.enqueueGitHubPoll(source, provider);
+    return this.enqueueGitHubPoll(source, provider, force);
   }
 
   private enqueueGitHubPoll(
     source: SourceConfig,
     provider: GitHubSourceProvider,
+    force: boolean,
   ): Promise<SourcePollResult> {
     const previous = this.pollQueues.get(source.id) ?? Promise.resolve();
     const current = previous.then(() =>
-      this.pollGitHubSourceSerial(source, provider),
+      this.pollGitHubSourceSerial(source, provider, force),
     );
     const settled = current.then(
       () => undefined,
@@ -491,6 +527,7 @@ export class ConduitApplication {
   private async pollGitHubSourceSerial(
     source: SourceConfig,
     provider: GitHubSourceProvider,
+    force: boolean,
   ): Promise<SourcePollResult> {
     const polledAt = this.currentTime();
     const polledAtIso = polledAt.toISOString();
@@ -499,7 +536,7 @@ export class ConduitApplication {
     try {
       providerResponse = await provider.poll({
         source,
-        cursor: previousCursor,
+        cursor: force ? undefined : previousCursor,
       });
     } catch (error) {
       return this.recordPollError(source, previousCursor, error, polledAtIso);
@@ -606,6 +643,7 @@ export class ConduitApplication {
       eventAndPlans?.plans ?? [],
       polledAt,
       cursor,
+      "poll",
     );
     return {
       sourceId: source.id,
@@ -738,6 +776,8 @@ export class ConduitApplication {
     return this.ledger.claimNextAction(
       this.currentTime(),
       this.leaseDurationMs,
+      this.maxAttempts,
+      this.maxOutcomeBytes,
     );
   }
 
@@ -754,7 +794,7 @@ export class ConduitApplication {
 
     let executionResult: ActionExecutionResult;
     let leaseHeartbeatLost = false;
-    const heartbeatInterval = setInterval(
+    const heartbeatInterval = this.leaseTimer.setInterval(
       () => {
         try {
           this.ledger.renewActionLease(
@@ -790,7 +830,7 @@ export class ConduitApplication {
         };
       }
     } finally {
-      clearInterval(heartbeatInterval);
+      this.leaseTimer.clearInterval(heartbeatInterval);
     }
 
     if (leaseHeartbeatLost) {
@@ -941,6 +981,8 @@ export class ConduitApplication {
       eventAndPlans?.event,
       eventAndPlans?.plans ?? [],
       receivedAt,
+      undefined,
+      observationMode,
     );
   }
 

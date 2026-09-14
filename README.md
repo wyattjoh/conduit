@@ -18,6 +18,8 @@ Ticket 02 additionally supports read-only GitHub branch polling through an injec
 
 Ticket 03 and ticket 04 add provider-neutral workflow-dispatch actions for GitHub and Forgejo. A dispatch action stores only its target forge, repository, workflow, ref, bounded string inputs, and named credential reference. The selected forge provider receives the matching resolved credential only during execution. Dispatch responses retain bounded run identities and classify known-unsent versus uncertain effects; uncertain attempts are reconciled through provider reads before retrying.
 
+Ticket 06 unifies relay and polling delivery. A newly accepted webhook receipt is durably written and acknowledged first, then triggers one forced exact-check poll through the same serialized source, ledger, router, and action seams. Scheduled polling remains the five-minute recovery path. Both observations retain their provider delivery IDs and observation mode, while one canonical green revision still creates at most one action plan per configuration revision. Action snapshots retain route IDs, attempt history, bounded correlation evidence, and external run identities so restart recovery remains inspectable.
+
 No GitHub or Forgejo network client is bundled in the portable core. The Cloudflare relay is an independently deployed Alchemy package; Conduit consumes it through an authenticated mailbox client. Host reconciliation, agent execution, and dashboard serving remain later phases.
 
 ## Configuration
@@ -51,7 +53,7 @@ No GitHub or Forgejo network client is bundled in the portable core. The Cloudfl
 }
 ```
 
-The parser rejects duplicate identifiers, unresolved source/action/secret references, unsupported action kinds, malformed values, and secret values. A GitHub source uses `provider: "github"`, `observationModes: ["poll"]`, and may set `pollIntervalMs`; the default is `300000`. A workflow action uses `kind: "workflow-dispatch"`, `provider: "github"` or `"forgejo"`, `repository`, `workflow`, `ref`, bounded string `inputs`, and a required `secretRef`. Input values may use `${event.sha}`, `${event.repository}`, `${event.ref}`, and related event placeholders. The JSON Schema supplies structural/code-point checks only; `parseConfig` is authoritative for UTF-8 byte limits on workflow fields, input keys and values, and aggregate serialized inputs, so schema-valid Unicode can still fail runtime validation. The normalized configuration contains explicit `undefined` values for omitted optional fields.
+The parser rejects duplicate identifiers, unresolved source/action/secret references, unsupported action kinds, malformed values, and secret values. A GitHub source uses `provider: "github"`, `observationModes: ["poll"]` or `["poll", "webhook"]`, and may set `pollIntervalMs`; the default is `300000`. A workflow action uses `kind: "workflow-dispatch"`, `provider: "github"` or `"forgejo"`, `repository`, `workflow`, `ref`, bounded string `inputs`, and a required `secretRef`. Input values may use `${event.sha}`, `${event.repository}`, `${event.ref}`, and related event placeholders. The JSON Schema supplies structural/code-point checks only; `parseConfig` is authoritative for UTF-8 byte limits on workflow fields, input keys and values, and aggregate serialized inputs, so schema-valid Unicode can still fail runtime validation. The normalized configuration contains explicit `undefined` values for omitted optional fields.
 
 ## Injected forge providers
 
@@ -68,7 +70,7 @@ The public relay contract is deliberately narrow:
 - `replay=true` re-reads retained receipts. Retention and mailbox capacity are bounded. Duplicate delivery IDs are idempotent, while conflicting reuse is rejected.
 - Only normalized delivery, event, repository, ref, SHA, timestamp, and bounded check fields are retained. Secrets, signatures, other headers, and raw webhook bodies never enter mailbox state or responses.
 
-`ConduitApplication.ingestRelayBatch` validates ordered receipt sequences and cursor invariants, reads a page through the injected `RelayMailboxClient`, writes each receipt through the existing durable local ledger, and acknowledges only the last receipt after all writes succeed. Relay receipts remain `not-green`; exact required-check promotion stays with the existing GitHub polling seam.
+`ConduitApplication.ingestRelayBatch` validates ordered receipt sequences and cursor invariants, writes each receipt through the existing durable local ledger, and acknowledges only the last receipt after all writes succeed for normal reads. Replay reads are observational: they are ingested idempotently but never acknowledged. Newly accepted receipts trigger one immediate, forced exact-check poll when the injected GitHub source provider is available; that poll uses the same source queue and canonical deduplication as scheduled recovery. Relay receipts remain `not-green` because the relay cannot prove the complete required-check policy. Replayed receipts do not trigger a second poll.
 
 Local tests use `InMemoryRelayStorage` and an injected `RelayTransport`; no Cloudflare, GitHub, or live credentials are needed. A deployment operator supplies `CONDUIT_GITHUB_WEBHOOK_SECRET` and `CONDUIT_MAILBOX_TOKEN` only to the Alchemy deployment environment.
 
@@ -114,7 +116,7 @@ bun run src/cli.ts run --config examples/forgejo-workflow.config.json --database
 bun run src/cli.ts inspect --config examples/bootstrap.config.json --database .conduit.sqlite
 ```
 
-The inspect projection shows secret references by name and never resolves or prints secret values. Action snapshots expose the latest external-effect classification (`not-sent`, `sent`, or `unknown`) without retaining credentials. Read-only inspection does not claim the writer-process lease. Source cursor snapshots expose only presence flags for opaque conditional values, never their contents. Receipt `observedAt` values must use the ISO-8601 date-time form `YYYY-MM-DDTHH:mm:ss[.fraction](Z|+/-HH:MM)`; timezone offsets such as `+05:30` are accepted.
+The inspect projection shows secret references by name and never resolves or prints secret values. Action snapshots expose route IDs, attempt history, bounded correlation identifiers, external run IDs, and the latest external-effect classification (`not-sent`, `sent`, or `unknown`) without retaining credentials. Read-only inspection does not claim the writer-process lease. Source cursor snapshots expose only presence flags for opaque conditional values, never their contents. Receipt snapshots identify whether an observation arrived through `poll`, `webhook`, or `synthetic`. Receipt `observedAt` values must use the ISO-8601 date-time form `YYYY-MM-DDTHH:mm:ss[.fraction](Z|+/-HH:MM)`; timezone offsets such as `+05:30` are accepted.
 
 ## Development
 

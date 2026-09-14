@@ -9,6 +9,7 @@ import {
   DurableMailbox,
   HttpRelayMailboxClient,
   InMemoryRelayStorage,
+  RecordingActionExecutor,
   defaultRelayMailboxOptions,
   handleRelayRequest,
   type RelayMailboxBatch,
@@ -18,6 +19,7 @@ import {
   type RelayReceiptDraft,
   type RelayTransport,
   type ConduitConfig,
+  type GitHubPollRequest,
   parseConfig,
 } from "../src/index.ts";
 
@@ -141,6 +143,37 @@ function makeRelayConfig(): ConduitConfig {
     ],
     routes: [],
     actions: [],
+  });
+}
+
+function makeRelayActionConfig(): ConduitConfig {
+  return parseConfig({
+    version: 1,
+    secrets: [],
+    sources: [
+      {
+        id: "github-upstream",
+        provider: "github",
+        repository: "example/devenv-agents",
+        ref: "refs/heads/main",
+        observationModes: ["poll", "webhook"],
+      },
+    ],
+    routes: [
+      {
+        id: "record-green",
+        sourceId: "github-upstream",
+        predicate: { state: "green" },
+        actionIds: ["record-revision"],
+      },
+    ],
+    actions: [
+      {
+        id: "record-revision",
+        kind: "record",
+        label: "recorded upstream revision",
+      },
+    ],
   });
 }
 
@@ -772,6 +805,258 @@ describe("durable mailbox contract", () => {
 });
 
 describe("Conduit relay ingestion", () => {
+  test("promotes a new webhook through the shared poll and action path", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const clock = makeClock();
+    const pollRequests: GitHubPollRequest[] = [];
+    const application = new ConduitApplication(makeRelayActionConfig(), {
+      databasePath,
+      executor: new RecordingActionExecutor(),
+      githubProvider: {
+        async poll(request) {
+          pollRequests.push(request);
+          return {
+            status: "changed",
+            sha: "abc123",
+            requiredChecks: ["build"],
+            checkRuns: [
+              {
+                name: "build",
+                sha: "abc123",
+                status: "completed",
+                conclusion: "success",
+              },
+            ],
+            etag: '"abc123"',
+            lastModified: "2026-09-13T12:00:00.000Z",
+            providerCursor: "abc123",
+            observedAt: "2026-09-13T12:00:00.000Z",
+            deliveryId: "delivery-poll",
+          };
+        },
+      },
+      githubWorkflowProvider: undefined,
+      forgejoWorkflowProvider: undefined,
+      secretResolver: undefined,
+      forgejoSecretResolver: undefined,
+      now: clock.now,
+      leaseTimer: undefined,
+      leaseDurationMs: 1_000,
+      maxAttempts: 3,
+      retryBaseDelayMs: 10,
+      maxOutcomeBytes: 4_096,
+      acquireProcessLease: true,
+    });
+    const mailbox = makeRelay(clock);
+    const accepted = await mailbox.accept(
+      makeDraft("delivery-webhook", "abc123"),
+    );
+    const relayReceipt = accepted.receipt;
+    if (relayReceipt === undefined) {
+      throw new Error("test mailbox did not accept the receipt");
+    }
+
+    const result = await application.ingestRelayBatch(
+      "github-upstream",
+      makeClient(makeRelayBatch([relayReceipt], "0", "1")),
+    );
+    const runs = await application.runPendingActions();
+    const snapshot = application.inspect();
+
+    expect(result.poll?.status).toBe("green");
+    expect(pollRequests).toHaveLength(1);
+    expect(pollRequests[0]?.cursor).toBeUndefined();
+    expect(snapshot.receipts).toHaveLength(2);
+    expect(
+      snapshot.receipts.map((receipt) => receipt.observationMode).sort(),
+    ).toEqual(["poll", "webhook"]);
+    expect(
+      snapshot.receipts.map((receipt) => receipt.deliveryId).sort(),
+    ).toEqual(["delivery-poll", "delivery-webhook"]);
+    expect(snapshot.events).toHaveLength(1);
+    expect(snapshot.events[0]?.receiptCount).toBe(2);
+    expect(snapshot.actions).toHaveLength(1);
+    expect(snapshot.actions[0]?.routeIds).toEqual(["record-green"]);
+    expect(snapshot.actions[0]?.attemptHistory).toHaveLength(1);
+    expect(
+      snapshot.actions[0]?.attemptHistory[0]?.outcome?.correlation,
+    ).toEqual(
+      expect.objectContaining({
+        eventKey: snapshot.events[0]?.eventKey,
+        actionId: "record-revision",
+        planId: snapshot.actions[0]?.planId,
+        attemptId: snapshot.actions[0]?.attemptHistory[0]?.attemptId,
+        routeIds: ["record-green"],
+      }),
+    );
+    expect(runs).toHaveLength(1);
+
+    application.close();
+  });
+
+  test("replays a webhook after restart without creating another canonical action", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const clock = makeClock();
+    const mailbox = makeRelay(clock);
+    const accepted = await mailbox.accept(
+      makeDraft("delivery-webhook", "abc123"),
+    );
+    const relayReceipt = accepted.receipt;
+    if (relayReceipt === undefined) {
+      throw new Error("test mailbox did not accept the receipt");
+    }
+    let pollCount = 0;
+    const provider = {
+      async poll(_request: GitHubPollRequest) {
+        pollCount += 1;
+        return {
+          status: "changed" as const,
+          sha: "abc123",
+          requiredChecks: ["build"],
+          checkRuns: [
+            {
+              name: "build",
+              sha: "abc123",
+              status: "completed" as const,
+              conclusion: "success" as const,
+            },
+          ],
+          etag: '"abc123"',
+          lastModified: "2026-09-13T12:00:00.000Z",
+          providerCursor: "abc123",
+          observedAt: "2026-09-13T12:00:00.000Z",
+          deliveryId: "delivery-poll",
+        };
+      },
+    };
+    const makeApplication = () =>
+      new ConduitApplication(makeRelayActionConfig(), {
+        databasePath,
+        executor: new RecordingActionExecutor(),
+        githubProvider: provider,
+        githubWorkflowProvider: undefined,
+        forgejoWorkflowProvider: undefined,
+        secretResolver: undefined,
+        forgejoSecretResolver: undefined,
+        now: clock.now,
+        leaseTimer: undefined,
+        leaseDurationMs: 1_000,
+        maxAttempts: 3,
+        retryBaseDelayMs: 10,
+        maxOutcomeBytes: 4_096,
+        acquireProcessLease: true,
+      });
+
+    const firstApplication = makeApplication();
+    await firstApplication.ingestRelayBatch(
+      "github-upstream",
+      makeClient(makeRelayBatch([relayReceipt], "0", "1")),
+    );
+    firstApplication.close();
+
+    const secondApplication = makeApplication();
+    const replay = await secondApplication.ingestRelayBatch(
+      "github-upstream",
+      makeClient(makeRelayBatch([relayReceipt], "0", "1")),
+    );
+    const runs = await secondApplication.runPendingActions();
+    const snapshot = secondApplication.inspect();
+
+    expect(replay.receipts[0]?.ingestion.receiptAccepted).toBe(false);
+    expect(snapshot.receipts).toHaveLength(2);
+    expect(snapshot.events).toHaveLength(1);
+    expect(snapshot.actions).toHaveLength(1);
+    expect(runs).toHaveLength(1);
+    expect(pollCount).toBe(1);
+
+    secondApplication.close();
+  });
+
+  test("replay ingestion preserves the real mailbox cursor until normal consumption", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const clock = makeClock();
+    const application = new ConduitApplication(makeRelayConfig(), {
+      databasePath,
+      executor: undefined,
+      githubProvider: undefined,
+      githubWorkflowProvider: undefined,
+      forgejoWorkflowProvider: undefined,
+      secretResolver: undefined,
+      forgejoSecretResolver: undefined,
+      now: clock.now,
+      leaseTimer: undefined,
+      leaseDurationMs: 1_000,
+      maxAttempts: 3,
+      retryBaseDelayMs: 10,
+      maxOutcomeBytes: 4_096,
+      acquireProcessLease: true,
+    });
+    const mailbox = makeRelay(clock);
+    const relayClient = new HttpRelayMailboxClient({
+      baseUrl: "https://relay.invalid/",
+      token: "mailbox-token",
+      transport: {
+        fetch: async (url, init) =>
+          handleRelayRequest(new Request(url, init), handlerOptions(mailbox)),
+      },
+    });
+    const accepted = await mailbox.accept(
+      makeDraft("delivery-replay", "abc123"),
+    );
+    if (accepted.receipt === undefined) {
+      throw new Error("test mailbox did not accept the receipt");
+    }
+    const partition = {
+      repository: "example/devenv-agents",
+      ref: "refs/heads/main",
+    };
+
+    const replay = await application.ingestRelayBatch(
+      "github-upstream",
+      relayClient,
+      {
+        partition: undefined,
+        cursor: undefined,
+        limit: undefined,
+        replay: true,
+      },
+    );
+    const stillPending = await relayClient.readBatch({
+      partition,
+      cursor: undefined,
+      limit: undefined,
+      replay: false,
+    });
+
+    const normal = await application.ingestRelayBatch(
+      "github-upstream",
+      relayClient,
+      {
+        partition: undefined,
+        cursor: undefined,
+        limit: undefined,
+        replay: false,
+      },
+    );
+    const afterAcknowledgment = await relayClient.readBatch({
+      partition,
+      cursor: undefined,
+      limit: undefined,
+      replay: false,
+    });
+
+    expect(replay.acknowledged).toBe(false);
+    expect(replay.receipts[0]?.ingestion.receiptAccepted).toBe(true);
+    expect(stillPending.receipts).toHaveLength(1);
+    expect(stillPending.receipts[0]?.deliveryId).toBe("delivery-replay");
+    expect(normal.acknowledged).toBe(true);
+    expect(normal.receipts[0]?.ingestion.receiptAccepted).toBe(false);
+    expect(afterAcknowledgment.receipts).toEqual([]);
+    expect(application.inspect().receipts).toHaveLength(1);
+
+    application.close();
+  });
+
   test("persists every relay receipt before acknowledging its ordered batch", async () => {
     const databasePath = await makeTemporaryDatabase();
     const application = new ConduitApplication(makeRelayConfig(), {
@@ -783,6 +1068,7 @@ describe("Conduit relay ingestion", () => {
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
       now: () => new Date("2026-09-13T12:10:00.000Z"),
+      leaseTimer: undefined,
       leaseDurationMs: 1_000,
       maxAttempts: 3,
       retryBaseDelayMs: 10,
@@ -837,6 +1123,7 @@ describe("Conduit relay ingestion", () => {
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
       now: () => new Date("2026-09-13T12:10:00.000Z"),
+      leaseTimer: undefined,
       leaseDurationMs: 1_000,
       maxAttempts: 3,
       retryBaseDelayMs: 10,
@@ -885,6 +1172,7 @@ describe("Conduit relay ingestion", () => {
       secretResolver: undefined,
       forgejoSecretResolver: undefined,
       now: () => new Date("2026-09-13T12:10:00.000Z"),
+      leaseTimer: undefined,
       leaseDurationMs: 1_000,
       maxAttempts: 3,
       retryBaseDelayMs: 10,

@@ -25,11 +25,11 @@ Conduit is a portable Bun and TypeScript service for turning trusted source obse
 - `src/relay.ts` is the stable public relay facade over those cohesive modules.
 - `src/cloudflare-worker.ts` binds the relay mailbox to a Cloudflare Durable Object Worker without exposing secrets or request bodies.
 - `infra/cloudflare.ts` and `alchemy.run.ts` own the typed, reproducible Alchemy deployment description.
-- `src/application.ts` composes the domain modules and source polling/relay ingestion seams.
+- `src/application.ts` composes the domain modules and unifies relay-triggered and scheduled source polling through one ingestion seam.
 - `src/executors.ts` contains the recording adapter, provider-neutral workflow executor, default action registry, and forge-specific executor bindings.
 - `src/cli.ts` is the operator-facing executable.
 
-The current phase supports synthetic observations, injected GitHub polling, authenticated Cloudflare relay mailbox ingestion, recording actions, and injected GitHub or Forgejo workflow dispatch through one provider-neutral contract. Credentials are independently resolved only at execution time; do not add live network clients, host reconciliation, or agent authority without an explicit ticket. The relay stores only normalized webhook envelopes and never logs or persists signing headers, secrets, or raw bodies.
+The current phase supports synthetic observations, injected GitHub polling, authenticated Cloudflare relay mailbox ingestion, immediate webhook-triggered exact-check polling, recording actions, and injected GitHub or Forgejo workflow dispatch through one provider-neutral contract. Credentials are independently resolved only at execution time; do not add live network clients, host reconciliation, or agent authority without an explicit ticket. The relay stores only normalized webhook envelopes and never logs or persists signing headers, secrets, or raw bodies.
 
 ## TypeScript conventions
 

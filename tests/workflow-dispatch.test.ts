@@ -13,6 +13,7 @@ import {
   type GitHubWorkflowDispatchRequest,
   type GitHubWorkflowProvider,
   type GitHubWorkflowReconciliationResponse,
+  type PollTimer,
   type SecretResolver,
   type WorkflowDispatchRequest,
   type WorkflowReconciliationResponse,
@@ -127,6 +128,7 @@ function makeOptions(
   provider: GitHubWorkflowProvider,
   secretResolver: SecretResolver,
   now: () => Date,
+  leaseTimer: PollTimer | undefined = undefined,
 ) {
   return {
     databasePath,
@@ -138,6 +140,7 @@ function makeOptions(
     forgejoSecretResolver: undefined,
     acquireProcessLease: true,
     now,
+    leaseTimer,
     leaseDurationMs: 1_000,
     maxAttempts: 3,
     retryBaseDelayMs: 10,
@@ -176,6 +179,7 @@ function makeForgejoOptions(
   secretResolver: SecretResolver,
   now: () => Date,
   githubProvider: GitHubSourceProvider | undefined = undefined,
+  leaseTimer: PollTimer | undefined = undefined,
 ) {
   return {
     databasePath,
@@ -187,6 +191,7 @@ function makeForgejoOptions(
     forgejoSecretResolver: secretResolver,
     acquireProcessLease: true,
     now,
+    leaseTimer,
     leaseDurationMs: 1_000,
     maxAttempts: 3,
     retryBaseDelayMs: 10,
@@ -354,19 +359,33 @@ describe("workflow dispatch", () => {
 
   test("renews action leases while provider execution is in flight", async () => {
     const databasePath = await makeTemporaryDatabase();
-    const baseTime = new Date("2026-09-13T12:00:00.000Z").getTime();
-    const startedAt = Date.now();
-    const now = (): Date =>
-      new Date(baseTime + Math.max(0, Date.now() - startedAt));
+    let currentTime = new Date("2026-09-13T12:00:00.000Z").getTime();
+    const now = (): Date => new Date(currentTime);
     let releaseDispatch: (() => void) | undefined;
+    let dispatchEntered: (() => void) | undefined;
     const dispatchFinished = new Promise<void>((resolve) => {
       releaseDispatch = resolve;
     });
+    const dispatchStarted = new Promise<void>((resolve) => {
+      dispatchEntered = resolve;
+    });
+    let heartbeat: (() => void) | undefined;
+    const leaseTimer: PollTimer = {
+      setInterval(callback, intervalMs) {
+        expect(intervalMs).toBe(20);
+        heartbeat = callback;
+        return "action-heartbeat";
+      },
+      clearInterval(handle) {
+        expect(handle).toBe("action-heartbeat");
+      },
+    };
     const provider: GitHubWorkflowProvider = {
       async getWorkflow() {
         return { exists: true };
       },
       async dispatch() {
+        dispatchEntered?.();
         await dispatchFinished;
         return { effect: "sent", externalId: "run-heartbeated" };
       },
@@ -384,14 +403,20 @@ describe("workflow dispatch", () => {
           },
         },
         now,
+        leaseTimer,
       ),
       leaseDurationMs: 60,
     });
 
     application.ingestReceipt(makeReceipt("receipt-1"));
     const runPromise = application.runNextAction();
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await dispatchStarted;
 
+    currentTime += 200;
+    if (heartbeat === undefined) {
+      throw new Error("action heartbeat was not scheduled");
+    }
+    heartbeat();
     expect(application.claimNextAction()).toBeUndefined();
     releaseDispatch?.();
     expect((await runPromise)?.status).toBe("succeeded");
@@ -438,6 +463,21 @@ describe("workflow dispatch", () => {
     expect(run?.status).toBe("succeeded");
     expect(run?.outcome?.externalId).toBe("run-123");
     expect(run?.outcome?.externalEffect).toBe("sent");
+    expect(snapshot.actions[0]?.attemptHistory[0]?.outcome?.externalId).toBe(
+      "run-123",
+    );
+    expect(
+      snapshot.actions[0]?.attemptHistory[0]?.outcome?.correlation,
+    ).toEqual(
+      expect.objectContaining({
+        receiptId: "receipt-1",
+        eventKey: snapshot.events[0]?.eventKey,
+        routeIds: ["dispatch-green"],
+        actionId: "dispatch-update",
+        planId: snapshot.actions[0]?.planId,
+        attemptId: snapshot.actions[0]?.attemptHistory[0]?.attemptId,
+      }),
+    );
     expect(resolvedNames).toEqual(["github-token"]);
     expect(dispatches).toHaveLength(1);
     expect(dispatches[0]?.credential).toBe("runtime-only-github-token");
@@ -738,6 +778,7 @@ describe("workflow dispatch", () => {
         },
       },
       now: () => new Date("2026-09-13T12:01:00.000Z"),
+      leaseTimer: undefined,
       leaseDurationMs: 1_000,
       maxAttempts: 3,
       retryBaseDelayMs: 10,

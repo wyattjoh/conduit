@@ -8,7 +8,7 @@
       "provider": "github",
       "repository": "example/devenv-agents",
       "ref": "refs/heads/main",
-      "observationModes": ["poll"],
+      "observationModes": ["poll", "webhook"],
       "secretRef": "github-source-token"
     }
   ],

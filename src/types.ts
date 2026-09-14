@@ -688,6 +688,24 @@ export type ActionPlanStatus =
 export type ActionExecutionStatus = "succeeded" | "failed" | "blocked";
 
 /**
+ * Standard identifiers linking an action result to its event-delivery graph.
+ */
+export interface ActionCorrelation {
+  /** Receipt that first established the canonical event. */
+  readonly receiptId: string;
+  /** Canonical event identity acted upon. */
+  readonly eventKey: string;
+  /** Route identifiers that selected the action. */
+  readonly routeIds: readonly string[];
+  /** Configured action identifier. */
+  readonly actionId: string;
+  /** Durable action-plan identifier. */
+  readonly planId: string;
+  /** Durable execution-attempt identifier. */
+  readonly attemptId: string;
+}
+
+/**
  * A bounded terminal result retained for operator inspection.
  */
 export interface ActionOutcome {
@@ -697,6 +715,8 @@ export interface ActionOutcome {
   readonly summary: string;
   /** Structured bounded evidence, if supplied by the executor. */
   readonly evidence: JsonObject | undefined;
+  /** Standard identifiers correlating this result to the event-delivery graph. */
+  readonly correlation: ActionCorrelation | undefined;
   /** Provider or action-specific identifier, if one exists. */
   readonly externalId: string | undefined;
   /** Provider-side effect classification, when the action has one. */
@@ -782,6 +802,8 @@ export interface PlannedAction {
   readonly event: CanonicalEvent;
   /** Action configuration snapshot. */
   readonly action: ActionConfig;
+  /** Route identifiers that selected this action, or undefined for legacy callers. */
+  readonly routeIds: readonly string[] | undefined;
   /** Immutable input snapshot for the executor. */
   readonly input: JsonObject;
 }
@@ -836,6 +858,8 @@ export interface ActionRunResult {
  * Read-only receipt projection for the operator CLI and dashboard seam.
  */
 export interface ReceiptSnapshot extends SourceReceipt {
+  /** Observation path that produced the durable receipt. */
+  readonly observationMode: ObservationMode;
   /** Timestamp when Conduit durably received the receipt. */
   readonly receivedAt: string;
 }
@@ -849,6 +873,40 @@ export interface EventSnapshot extends CanonicalEvent {
 }
 
 /**
+ * Durable lifecycle states for one action execution attempt.
+ */
+export type ActionAttemptStatus =
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "blocked"
+  | "expired";
+
+/**
+ * Read-only execution-attempt projection for operator inspection.
+ */
+export interface ActionAttemptSnapshot {
+  /** Durable attempt identifier. */
+  readonly attemptId: string;
+  /** Durable action-plan identifier. */
+  readonly planId: string;
+  /** One-based attempt number for the action plan. */
+  readonly attemptNumber: number;
+  /** Lease identifier assigned to this attempt. */
+  readonly leaseId: string;
+  /** Attempt lifecycle state. */
+  readonly status: ActionAttemptStatus;
+  /** Provider-side effect classification recorded for the attempt. */
+  readonly externalEffect: ActionExternalEffect;
+  /** Timestamp at which the attempt started. */
+  readonly startedAt: string;
+  /** Timestamp at which the attempt finished, or undefined while running. */
+  readonly finishedAt: string | undefined;
+  /** Bounded result evidence, or undefined for an unfinished attempt. */
+  readonly outcome: ActionOutcome | undefined;
+}
+
+/**
  * Read-only action-plan projection for operators.
  */
 export interface ActionSnapshot {
@@ -858,12 +916,16 @@ export interface ActionSnapshot {
   readonly eventKey: string;
   /** Action configuration identifier. */
   readonly actionId: string;
+  /** Route identifiers that selected this action. */
+  readonly routeIds: readonly string[];
   /** Configuration revision used for the plan. */
   readonly configRevision: string;
   /** Current lifecycle state. */
   readonly status: ActionPlanStatus;
   /** Number of execution attempts, including expired leases. */
   readonly attempts: number;
+  /** Durable attempt history in attempt-number order. */
+  readonly attemptHistory: readonly ActionAttemptSnapshot[];
   /** Next eligible execution timestamp. */
   readonly availableAt: string;
   /** Lease identifier while running, otherwise undefined. */

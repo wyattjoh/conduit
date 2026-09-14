@@ -62,7 +62,10 @@ export {
   routeReceipt,
 } from "./routing.ts";
 export type {
+  ActionAttemptSnapshot,
+  ActionAttemptStatus,
   ActionConfig,
+  ActionCorrelation,
   ActionExecutionRequest,
   ActionExecutionResult,
   ActionExternalEffect,

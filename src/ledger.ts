@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import type {
   ActionConfig,
   ActionExecutionResult,
+  ActionExternalEffect,
   ActionOutcome,
   ActionPlanStatus,
   ActionRunResult,
@@ -22,7 +23,9 @@ import type {
   SourceReceipt,
 } from "./types.ts";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 4;
+const RUNTIME_LEASE_NAME = "conduit-process";
+const RUNTIME_LEASE_DURATION_MS = 30_000;
 
 type SqlRow = Record<string, unknown>;
 type RunMetadata = { readonly changes: number };
@@ -33,23 +36,67 @@ type PersistedOutcome = ActionOutcome;
  */
 export class EventLedger {
   private readonly database: Database;
+  private readonly now: () => Date;
+  private readonly runtimeLeaseId = randomUUID();
+  private readonly processLeaseEnabled: boolean;
+  private runtimeLeaseHeartbeat: ReturnType<typeof setInterval> | undefined;
 
   /**
-   * Open or create a versioned Conduit SQLite database.
+   * Open or create a versioned Conduit SQLite database and acquire its process lease.
    *
    * @param databasePath SQLite filename, or `:memory:` for an isolated process.
+   * @param now Clock used for process-lease expiry, or the system clock by default.
+   * @param processLeaseEnabled Whether to acquire a writer-process lease.
    */
-  constructor(databasePath: string) {
+  constructor(
+    databasePath: string,
+    now: () => Date = () => new Date(),
+    processLeaseEnabled = true,
+  ) {
     this.database = new Database(databasePath);
-    this.database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-    this.applyMigrations();
+    this.now = now;
+    this.processLeaseEnabled = processLeaseEnabled;
+    try {
+      this.database.exec(
+        "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+      );
+      this.applyMigrations();
+      if (this.processLeaseEnabled) {
+        this.acquireRuntimeLease();
+        this.runtimeLeaseHeartbeat = setInterval(
+          () => {
+            try {
+              this.touchRuntimeLease(this.now());
+            } catch {
+              // The next ledger operation will surface a lost process lease.
+            }
+          },
+          Math.max(1, Math.floor(RUNTIME_LEASE_DURATION_MS / 3)),
+        );
+      }
+    } catch (error) {
+      this.database.close();
+      throw error;
+    }
   }
 
   /**
-   * Close the underlying SQLite connection.
+   * Close the underlying SQLite connection and release this process lease.
    */
   close(): void {
-    this.database.close();
+    if (this.runtimeLeaseHeartbeat !== undefined) {
+      clearInterval(this.runtimeLeaseHeartbeat);
+    }
+    try {
+      if (this.processLeaseEnabled) {
+        this.database.run(
+          `DELETE FROM runtime_leases WHERE lease_name = ? AND owner_id = ?`,
+          [RUNTIME_LEASE_NAME, this.runtimeLeaseId],
+        );
+      }
+    } finally {
+      this.database.close();
+    }
   }
 
   /**
@@ -69,6 +116,7 @@ export class EventLedger {
     receivedAt: Date,
     sourceCursor: SourceCursor | undefined = undefined,
   ): IngestionResult {
+    this.touchRuntimeLease(receivedAt);
     const receivedAtIso = toIso(receivedAt);
     let receiptAccepted = false;
     let canonicalEventCreated = false;
@@ -232,6 +280,7 @@ export class EventLedger {
    * @returns The cursor after it was durably persisted.
    */
   recordSourceCursor(cursor: SourceCursor): SourceCursor {
+    this.touchRuntimeLease(this.now());
     const transaction = this.database.transaction(() => {
       this.upsertSourceCursorUnsafe(cursor);
     });
@@ -301,6 +350,7 @@ export class EventLedger {
    * @returns Number of action plans made eligible again.
    */
   recoverExpiredLeases(now: Date): number {
+    this.touchRuntimeLease(now);
     let recovered = 0;
     const nowIso = toIso(now);
     const transaction = this.database.transaction(() => {
@@ -321,6 +371,7 @@ export class EventLedger {
     now: Date,
     leaseDurationMs: number,
   ): ClaimedAction | undefined {
+    this.touchRuntimeLease(now);
     if (!Number.isSafeInteger(leaseDurationMs) || leaseDurationMs < 1) {
       throw new RangeError("leaseDurationMs must be a positive safe integer");
     }
@@ -337,7 +388,17 @@ export class EventLedger {
              event_json,
              action_json,
              input_json,
-             attempts
+             attempts,
+             (SELECT external_effect
+              FROM action_attempts AS previous_attempts
+              WHERE previous_attempts.plan_id = action_plans.plan_id
+              ORDER BY previous_attempts.attempt_number DESC
+              LIMIT 1) AS previous_external_effect,
+             (SELECT outcome_json
+              FROM action_attempts AS previous_attempts
+              WHERE previous_attempts.plan_id = action_plans.plan_id
+              ORDER BY previous_attempts.attempt_number DESC
+              LIMIT 1) AS previous_outcome_json
            FROM action_plans
            WHERE status = 'queued' AND available_at <= ?
            ORDER BY created_at ASC, plan_id ASC
@@ -354,6 +415,14 @@ export class EventLedger {
       const leaseId = randomUUID();
       const attemptId = randomUUID();
       const leaseExpiresAt = toIso(new Date(now.getTime() + leaseDurationMs));
+      const previousExternalEffect = nullableExternalEffect(
+        row,
+        "previous_external_effect",
+      );
+      const previousOutcome = nullableJson<ActionOutcome>(
+        row,
+        "previous_outcome_json",
+      );
 
       this.database.run(
         `UPDATE action_plans
@@ -368,11 +437,12 @@ export class EventLedger {
            attempt_number,
            lease_id,
            status,
+           external_effect,
            started_at,
            finished_at,
            outcome_json,
            error_message
-         ) VALUES (?, ?, ?, ?, 'running', ?, NULL, NULL, NULL)`,
+         ) VALUES (?, ?, ?, ?, 'running', 'unknown', ?, NULL, NULL, NULL)`,
         [attemptId, planId, nextAttempt, leaseId, nowIso],
       );
 
@@ -385,10 +455,46 @@ export class EventLedger {
         action: parseJson<ActionConfig>(row, "action_json"),
         input: parseJson<JsonObject>(row, "input_json"),
         startedAt: nowIso,
+        recovery:
+          previousExternalEffect !== undefined &&
+          previousExternalEffect !== "not-sent",
+        previousOutcome,
       };
     });
     transaction();
     return claimed;
+  }
+
+  /**
+   * Renew an action lease while its external execution is still in flight.
+   *
+   * @param claim Lease whose ownership must be retained.
+   * @param now Current time used for lease expiry.
+   * @param leaseDurationMs Duration of the renewed action lease.
+   * @throws LeaseLostError when this process no longer owns the action lease.
+   */
+  renewActionLease(
+    claim: ClaimedAction,
+    now: Date,
+    leaseDurationMs: number,
+  ): void {
+    if (!Number.isSafeInteger(leaseDurationMs) || leaseDurationMs < 1) {
+      throw new RangeError("leaseDurationMs must be a positive safe integer");
+    }
+    this.touchRuntimeLease(now);
+    const result = this.database.run(
+      `UPDATE action_plans
+       SET lease_expires_at = ?
+       WHERE plan_id = ? AND lease_id = ? AND status = 'running'`,
+      [
+        toIso(new Date(now.getTime() + leaseDurationMs)),
+        claim.planId,
+        claim.leaseId,
+      ],
+    ) as RunMetadata;
+    if (result.changes !== 1) {
+      throw new LeaseLostError(claim.planId);
+    }
   }
 
   /**
@@ -410,9 +516,16 @@ export class EventLedger {
     retryBaseDelayMs: number,
     maxOutcomeBytes: number,
   ): ActionRunResult {
+    this.touchRuntimeLease(finishedAt);
     validateExecutionLimits(maxAttempts, retryBaseDelayMs, maxOutcomeBytes);
     const finishedAtIso = toIso(finishedAt);
-    const outcome = boundOutcome(result, finishedAtIso, maxOutcomeBytes);
+    const externalEffect = normalizedExternalEffect(result);
+    const outcome = boundOutcome(
+      result,
+      finishedAtIso,
+      maxOutcomeBytes,
+      externalEffect,
+    );
     const outcomeJson = JSON.stringify(outcome);
     let runStatus: ActionRunResult["status"] = "failed";
 
@@ -476,10 +589,11 @@ export class EventLedger {
 
       this.database.run(
         `UPDATE action_attempts
-         SET status = ?, finished_at = ?, outcome_json = ?, error_message = ?
+         SET status = ?, external_effect = ?, finished_at = ?, outcome_json = ?, error_message = ?
          WHERE attempt_id = ? AND lease_id = ?`,
         [
           result.status,
+          externalEffect,
           finishedAtIso,
           outcomeJson,
           result.status === "failed" ? outcome.summary : null,
@@ -496,6 +610,7 @@ export class EventLedger {
       attemptId: claim.attemptId,
       status: runStatus,
       outcome: terminalOutcome(runStatus, outcome),
+      externalEffect,
     };
   }
 
@@ -591,6 +706,11 @@ export class EventLedger {
            available_at,
            lease_id,
            lease_expires_at,
+           (SELECT external_effect
+            FROM action_attempts AS latest_attempts
+            WHERE latest_attempts.plan_id = action_plans.plan_id
+            ORDER BY latest_attempts.attempt_number DESC
+            LIMIT 1) AS last_external_effect,
            outcome_json,
            created_at,
            updated_at
@@ -608,6 +728,7 @@ export class EventLedger {
       availableAt: stringColumn(row, "available_at"),
       leaseId: nullableStringColumn(row, "lease_id"),
       leaseExpiresAt: nullableStringColumn(row, "lease_expires_at"),
+      lastExternalEffect: nullableExternalEffect(row, "last_external_effect"),
       outcome: nullableJson<ActionOutcome>(row, "outcome_json"),
       createdAt: stringColumn(row, "created_at"),
       updatedAt: stringColumn(row, "updated_at"),
@@ -628,6 +749,49 @@ export class EventLedger {
       sourceCursors: this.listSourceCursors(),
       actions: this.listActions(),
     };
+  }
+
+  private acquireRuntimeLease(): void {
+    const now = this.now();
+    const nowIso = toIso(now);
+    const expiresAt = toIso(
+      new Date(now.getTime() + RUNTIME_LEASE_DURATION_MS),
+    );
+    this.database.run(
+      `INSERT INTO runtime_leases (lease_name, owner_id, lease_expires_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (lease_name) DO UPDATE SET
+         owner_id = excluded.owner_id,
+         lease_expires_at = excluded.lease_expires_at
+       WHERE runtime_leases.lease_expires_at <= ?`,
+      [RUNTIME_LEASE_NAME, this.runtimeLeaseId, expiresAt, nowIso],
+    );
+    const row = this.database
+      .query(
+        `SELECT owner_id
+         FROM runtime_leases
+         WHERE lease_name = ?`,
+      )
+      .get(RUNTIME_LEASE_NAME) as SqlRow | null;
+    if (row === null || stringColumn(row, "owner_id") !== this.runtimeLeaseId) {
+      throw new Error("Conduit database is already leased by another process");
+    }
+  }
+
+  private touchRuntimeLease(now: Date): void {
+    const result = this.database.run(
+      `UPDATE runtime_leases
+       SET lease_expires_at = ?
+       WHERE lease_name = ? AND owner_id = ?`,
+      [
+        toIso(new Date(now.getTime() + RUNTIME_LEASE_DURATION_MS)),
+        RUNTIME_LEASE_NAME,
+        this.runtimeLeaseId,
+      ],
+    ) as RunMetadata;
+    if (result.changes !== 1) {
+      throw new Error("Conduit database process lease was lost");
+    }
   }
 
   private applyMigrations(): void {
@@ -728,6 +892,24 @@ export class EventLedger {
               last_successful_poll_at TEXT,
               last_polled_at TEXT NOT NULL,
               last_error_json TEXT
+            );
+          `);
+          this.database.exec(`PRAGMA user_version = ${version}`);
+        }
+        if (version === 3) {
+          this.database.exec(`
+            ALTER TABLE action_attempts
+            ADD COLUMN external_effect TEXT NOT NULL DEFAULT 'unknown'
+              CHECK (external_effect IN ('not-sent', 'sent', 'unknown'));
+          `);
+          this.database.exec(`PRAGMA user_version = ${version}`);
+        }
+        if (version === 4) {
+          this.database.exec(`
+            CREATE TABLE IF NOT EXISTS runtime_leases (
+              lease_name TEXT PRIMARY KEY NOT NULL,
+              owner_id TEXT NOT NULL,
+              lease_expires_at TEXT NOT NULL
             );
           `);
           this.database.exec(`PRAGMA user_version = ${version}`);
@@ -843,10 +1025,24 @@ function validateExecutionLimits(
   }
 }
 
+function normalizedExternalEffect(
+  result: ActionExecutionResult,
+): ActionExternalEffect {
+  if (
+    result.externalEffect === "not-sent" ||
+    result.externalEffect === "sent" ||
+    result.externalEffect === "unknown"
+  ) {
+    return result.externalEffect;
+  }
+  return result.status === "failed" ? "not-sent" : "sent";
+}
+
 function boundOutcome(
   result: ActionExecutionResult,
   finishedAt: string,
   maxOutcomeBytes: number,
+  externalEffect: ActionExternalEffect,
 ): PersistedOutcome {
   const complete = (
     summary: string,
@@ -858,6 +1054,7 @@ function boundOutcome(
       summary,
       evidence,
       externalId,
+      externalEffect,
       finishedAt,
     }) satisfies ActionOutcome;
 
@@ -993,6 +1190,20 @@ function numberColumn(row: SqlRow, column: string): number {
     throw new Error(`Expected numeric column ${column}`);
   }
   return value;
+}
+
+function nullableExternalEffect(
+  row: SqlRow,
+  column: string,
+): ActionExternalEffect | undefined {
+  const value = row[column];
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (value === "not-sent" || value === "sent" || value === "unknown") {
+    return value;
+  }
+  throw new Error(`Expected external-effect column ${column}`);
 }
 
 function parseJson<T>(row: SqlRow, column: string): T {

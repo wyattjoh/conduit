@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type {
   ActionConfig,
   ConduitConfig,
+  GitHubWorkflowDispatchActionConfig,
   EventPredicate,
   EventState,
   ObservationMode,
@@ -10,6 +11,7 @@ import type {
   SecretConfig,
   SourceConfig,
   SourceProvider,
+  WorkflowInputs,
 } from "./types.ts";
 
 const CONFIG_VERSION = 1 as const;
@@ -21,6 +23,11 @@ export const DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1_000;
 const DEFAULT_OUTCOME_BYTES = 4_096;
 const MIN_OUTCOME_BYTES = 128;
 const MAX_OUTCOME_BYTES = 1_048_576;
+const MAX_WORKFLOW_INPUTS = 64;
+const MAX_WORKFLOW_INPUT_KEY_BYTES = 128;
+const MAX_WORKFLOW_INPUT_VALUE_BYTES = 1_024;
+const MAX_WORKFLOW_INPUTS_BYTES = 8_192;
+const MAX_WORKFLOW_FIELD_BYTES = 512;
 const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic", "github"]);
 const OBSERVATION_MODES = new Set<ObservationMode>(["synthetic", "poll"]);
 const EVENT_STATES = new Set<EventState>(["green", "not-green"]);
@@ -476,20 +483,9 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
       continue;
     }
 
-    assertKnownKeys(
-      record,
-      ["id", "kind", "label", "secretRef", "maxOutcomeBytes"],
-      path,
-      issues,
-    );
     const id = requiredString(record.id, `${path}.id`, issues);
     const kind = record.kind;
     const label = optionalString(record.label, `${path}.label`, issues) ?? id;
-    const secretRef = optionalString(
-      record.secretRef,
-      `${path}.secretRef`,
-      issues,
-    );
     const maxOutcomeBytes = positiveInteger(
       record.maxOutcomeBytes,
       `${path}.maxOutcomeBytes`,
@@ -497,16 +493,115 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
       issues,
     );
 
-    if (kind !== "record") {
-      issues.push(`${path}.kind must be 'record' in bootstrap phase`);
+    if (kind === "record") {
+      assertKnownKeys(
+        record,
+        ["id", "kind", "label", "secretRef", "maxOutcomeBytes"],
+        path,
+        issues,
+      );
+      const secretRef = optionalString(
+        record.secretRef,
+        `${path}.secretRef`,
+        issues,
+      );
+      if (
+        id !== undefined &&
+        label !== undefined &&
+        maxOutcomeBytes !== undefined
+      ) {
+        actions.push({ id, kind, label, secretRef, maxOutcomeBytes });
+      }
+      continue;
     }
-    if (
-      id !== undefined &&
-      label !== undefined &&
-      maxOutcomeBytes !== undefined
-    ) {
-      actions.push({ id, kind: "record", label, secretRef, maxOutcomeBytes });
+
+    if (kind === "workflow-dispatch") {
+      assertKnownKeys(
+        record,
+        [
+          "id",
+          "kind",
+          "label",
+          "provider",
+          "repository",
+          "workflow",
+          "ref",
+          "inputs",
+          "secretRef",
+          "maxOutcomeBytes",
+        ],
+        path,
+        issues,
+      );
+      const provider = requiredString(
+        record.provider,
+        `${path}.provider`,
+        issues,
+      );
+      const repository = boundedRequiredString(
+        record.repository,
+        `${path}.repository`,
+        MAX_WORKFLOW_FIELD_BYTES,
+        issues,
+      );
+      const workflow = boundedRequiredString(
+        record.workflow,
+        `${path}.workflow`,
+        MAX_WORKFLOW_FIELD_BYTES,
+        issues,
+      );
+      const ref = boundedRequiredString(
+        record.ref,
+        `${path}.ref`,
+        MAX_WORKFLOW_FIELD_BYTES,
+        issues,
+      );
+      const inputs = parseWorkflowInputs(record.inputs, path, issues);
+      const secretRef = requiredString(
+        record.secretRef,
+        `${path}.secretRef`,
+        issues,
+      );
+
+      if (provider !== undefined && provider !== "github") {
+        issues.push(`${path}.provider must be 'github'`);
+      }
+      if (
+        id !== undefined &&
+        label !== undefined &&
+        maxOutcomeBytes !== undefined &&
+        repository !== undefined &&
+        workflow !== undefined &&
+        ref !== undefined &&
+        inputs !== undefined &&
+        secretRef !== undefined &&
+        provider === "github"
+      ) {
+        actions.push({
+          id,
+          kind,
+          label,
+          provider: "github",
+          repository,
+          workflow,
+          ref,
+          inputs,
+          secretRef,
+          maxOutcomeBytes,
+        } satisfies GitHubWorkflowDispatchActionConfig);
+      }
+      continue;
     }
+
+    assertKnownKeys(
+      record,
+      ["id", "kind", "label", "secretRef", "maxOutcomeBytes"],
+      path,
+      issues,
+    );
+    issues.push(
+      `${path}.kind must be 'record' or 'workflow-dispatch' in this phase`,
+    );
   }
 
   assertUnique(
@@ -516,6 +611,65 @@ function parseActions(value: unknown, issues: string[]): ActionConfig[] {
     issues,
   );
   return actions;
+}
+
+function parseWorkflowInputs(
+  value: unknown,
+  path: string,
+  issues: string[],
+): WorkflowInputs | undefined {
+  if (value === undefined) {
+    return {};
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    issues.push(`${path}.inputs must be an object of string values`);
+    return undefined;
+  }
+
+  const inputs = Object.create(null) as Record<string, string>;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_WORKFLOW_INPUTS) {
+    issues.push(
+      `${path}.inputs must contain no more than ${MAX_WORKFLOW_INPUTS} values`,
+    );
+  }
+  for (const [name, input] of entries.slice(0, MAX_WORKFLOW_INPUTS)) {
+    if (
+      byteLength(name) === 0 ||
+      byteLength(name) > MAX_WORKFLOW_INPUT_KEY_BYTES
+    ) {
+      issues.push(
+        `${path}.inputs key '${name}' must be from 1 through ${MAX_WORKFLOW_INPUT_KEY_BYTES} bytes`,
+      );
+      continue;
+    }
+    if (
+      typeof input !== "string" ||
+      byteLength(input) > MAX_WORKFLOW_INPUT_VALUE_BYTES
+    ) {
+      issues.push(
+        `${path}.inputs.${name} must be a string of at most ${MAX_WORKFLOW_INPUT_VALUE_BYTES} bytes`,
+      );
+      continue;
+    }
+    inputs[name] = input;
+  }
+
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(inputs);
+  } catch {
+    serialized = undefined;
+  }
+  if (
+    serialized === undefined ||
+    byteLength(serialized) > MAX_WORKFLOW_INPUTS_BYTES
+  ) {
+    issues.push(
+      `${path}.inputs must serialize to no more than ${MAX_WORKFLOW_INPUTS_BYTES} bytes`,
+    );
+  }
+  return inputs;
 }
 
 function asRecord(
@@ -552,6 +706,20 @@ function requiredString(
     return undefined;
   }
   return value;
+}
+
+function boundedRequiredString(
+  value: unknown,
+  path: string,
+  maxBytes: number,
+  issues: string[],
+): string | undefined {
+  const string = requiredString(value, path, issues);
+  if (string !== undefined && byteLength(string) > maxBytes) {
+    issues.push(`${path} must be no more than ${maxBytes} bytes`);
+    return undefined;
+  }
+  return string;
 }
 
 function optionalString(
@@ -675,6 +843,10 @@ function assertUnique(
     }
     seen.add(value);
   }
+}
+
+function byteLength(value: string): number {
+  return Buffer.byteLength(value, "utf8");
 }
 
 function errorMessage(error: unknown): string {

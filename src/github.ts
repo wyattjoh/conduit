@@ -1,7 +1,11 @@
 import type {
+  ActionExternalEffect,
   EventState,
   GitHubCheckRun,
   GitHubPollResponse,
+  GitHubWorkflowDispatchResponse,
+  GitHubWorkflowLookupResponse,
+  GitHubWorkflowReconciliationResponse,
   SourcePollError,
   SourcePollErrorKind,
 } from "./types.ts";
@@ -9,6 +13,13 @@ import type {
 const MAX_ERROR_MESSAGE_BYTES = 512;
 const MAX_REQUIRED_CHECKS = 256;
 const MAX_CHECK_RUNS = 1_024;
+
+/**
+ * Failure categories produced by the GitHub workflow mutation boundary.
+ */
+export type GitHubWorkflowErrorKind =
+  | SourcePollErrorKind
+  | "workflow-not-found";
 
 /**
  * Error raised by an injected GitHub source provider with a stable classification.
@@ -36,6 +47,158 @@ export class GitHubProviderError extends Error {
     this.kind = kind;
     this.statusCode = statusCode;
   }
+}
+
+/**
+ * Error raised by an injected GitHub workflow provider.
+ *
+ * The external-effect classification tells the action executor whether it may retry directly or
+ * must reconcile provider state first.
+ */
+export class GitHubWorkflowProviderError extends Error {
+  /** Stable workflow-provider failure category. */
+  readonly kind: GitHubWorkflowErrorKind;
+  /** Provider-side effect classification for the failed request. */
+  readonly externalEffect: ActionExternalEffect;
+  /** HTTP status associated with the failure, when available. */
+  readonly statusCode: number | undefined;
+
+  /**
+   * Create a classified workflow-provider error.
+   *
+   * @param kind Stable workflow failure category.
+   * @param message Provider failure detail, which will not be persisted by Conduit.
+   * @param externalEffect Effect classification, or an HTTP status for compatibility.
+   * @param statusCode HTTP status, when available.
+   */
+  constructor(
+    kind: GitHubWorkflowErrorKind,
+    message: string,
+    externalEffect: ActionExternalEffect | number | undefined = undefined,
+    statusCode: number | undefined = undefined,
+  ) {
+    super(boundMessage(message));
+    this.name = "GitHubWorkflowProviderError";
+    this.kind = kind;
+    if (typeof externalEffect === "number") {
+      this.externalEffect = workflowErrorEffect(kind);
+      this.statusCode = externalEffect;
+    } else {
+      this.externalEffect = externalEffect ?? workflowErrorEffect(kind);
+      this.statusCode = statusCode;
+    }
+  }
+}
+
+/**
+ * Validate a provider response describing GitHub workflow discovery.
+ *
+ * @param value Unknown value returned by an injected workflow provider.
+ * @returns A normalized workflow lookup response.
+ * @throws GitHubWorkflowProviderError when the response is malformed.
+ */
+export function parseGitHubWorkflowLookupResponse(
+  value: unknown,
+): GitHubWorkflowLookupResponse {
+  if (!isRecord(value) || typeof value.exists !== "boolean") {
+    throw invalidWorkflowResponse(
+      "workflow lookup response.exists must be a boolean",
+    );
+  }
+  return { exists: value.exists };
+}
+
+/**
+ * Validate a provider response describing a GitHub workflow dispatch.
+ *
+ * @param value Unknown value returned by an injected workflow provider.
+ * @returns A bounded dispatch response.
+ * @throws GitHubWorkflowProviderError when the response is malformed.
+ */
+export function parseGitHubWorkflowDispatchResponse(
+  value: unknown,
+): GitHubWorkflowDispatchResponse {
+  if (!isRecord(value)) {
+    throw invalidWorkflowResponse("dispatch response must be an object");
+  }
+  const effect = value.effect;
+  if (effect !== "not-sent" && effect !== "sent" && effect !== "unknown") {
+    throw invalidWorkflowResponse(
+      "dispatch response.effect must be 'not-sent', 'sent', or 'unknown'",
+    );
+  }
+  const externalId = optionalBoundedString(
+    value.externalId,
+    "dispatch response.externalId",
+  );
+  if (
+    effect === "sent" &&
+    value.externalId !== undefined &&
+    externalId === undefined
+  ) {
+    throw invalidWorkflowResponse(
+      "dispatch response.externalId must be undefined or a non-empty string",
+    );
+  }
+  return { effect, externalId };
+}
+
+/**
+ * Validate a provider response describing reconciliation of a GitHub workflow dispatch.
+ *
+ * @param value Unknown value returned by an injected workflow provider.
+ * @returns A bounded reconciliation response.
+ * @throws GitHubWorkflowProviderError when the response is malformed.
+ */
+export function parseGitHubWorkflowReconciliationResponse(
+  value: unknown,
+): GitHubWorkflowReconciliationResponse {
+  if (!isRecord(value)) {
+    throw invalidWorkflowResponse("reconciliation response must be an object");
+  }
+  const status = value.status;
+  if (status !== "found" && status !== "not-found" && status !== "unknown") {
+    throw invalidWorkflowResponse(
+      "reconciliation response.status must be 'found', 'not-found', or 'unknown'",
+    );
+  }
+  const externalId = optionalBoundedString(
+    value.externalId,
+    "reconciliation response.externalId",
+  );
+  return { status, externalId };
+}
+
+/**
+ * Classify a workflow-provider exception without retaining provider message content.
+ *
+ * @param error Exception raised by a workflow provider.
+ * @returns A stable external-effect classification and failure category.
+ */
+export function classifyGitHubWorkflowProviderError(error: unknown): {
+  readonly kind: GitHubWorkflowErrorKind;
+  readonly externalEffect: ActionExternalEffect;
+  readonly statusCode: number | undefined;
+} {
+  if (error instanceof GitHubWorkflowProviderError) {
+    return {
+      kind: error.kind,
+      externalEffect: error.externalEffect,
+      statusCode: error.statusCode,
+    };
+  }
+  if (error instanceof GitHubProviderError) {
+    return {
+      kind: error.kind,
+      externalEffect: workflowErrorEffect(error.kind),
+      statusCode: error.statusCode,
+    };
+  }
+  return {
+    kind: "unknown",
+    externalEffect: "unknown",
+    statusCode: readStatusCode(error),
+  };
 }
 
 /**
@@ -297,6 +460,25 @@ function boundedString(value: unknown, _path: string): string | undefined {
 
 function invalidResponse(message: string): GitHubProviderError {
   return new GitHubProviderError("invalid-response", message);
+}
+
+function workflowErrorEffect(
+  kind: GitHubWorkflowErrorKind,
+): ActionExternalEffect {
+  return kind === "authentication" ||
+    kind === "forbidden" ||
+    kind === "not-found" ||
+    kind === "workflow-not-found"
+    ? "not-sent"
+    : "unknown";
+}
+
+function invalidWorkflowResponse(message: string): GitHubWorkflowProviderError {
+  return new GitHubWorkflowProviderError(
+    "invalid-response",
+    message,
+    "unknown",
+  );
 }
 
 function isRetryable(kind: SourcePollErrorKind): boolean {

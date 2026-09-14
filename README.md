@@ -10,13 +10,15 @@ Ticket 01 supports:
 - synthetic receipts for exact revisions;
 - canonical green-event and action-plan deduplication;
 - transactional SQLite persistence;
-- one-at-a-time leased execution with expired-lease recovery;
+- one-at-a-time leased execution with heartbeated action leases, single-process database ownership, and expired-lease recovery;
 - a replaceable `ActionExecutor` boundary and in-memory recording adapter; and
 - read-only operator inspection through the CLI.
 
-Ticket 02 additionally supports read-only GitHub branch polling through an injected provider. A poll persists its source cursor and receipt transactionally, evaluates required checks for the exact branch SHA, and routes only green revisions. GitHub polling defaults to five minutes and uses the provider's conditional cursor when available. No GitHub network client or credential is bundled in the portable core.
+Ticket 02 additionally supports read-only GitHub branch polling through an injected provider. A poll persists its source cursor and receipt transactionally, evaluates required checks for the exact branch SHA, and routes only green revisions. GitHub polling defaults to five minutes and uses the provider's conditional cursor when available.
 
-Forge mutation adapters, relay consumption, host reconciliation, agent execution, and dashboard serving are later phases.
+Ticket 03 adds GitHub workflow-dispatch actions. A dispatch action stores only its repository, workflow, ref, bounded string inputs, and named credential reference. The injected workflow provider receives the resolved credential only during execution. Dispatch responses retain bounded run identities and classify known-unsent versus uncertain effects; uncertain attempts are reconciled through provider reads before retrying.
+
+No GitHub network client or credential is bundled in the portable core. Forgejo dispatch, relay consumption, host reconciliation, agent execution, and dashboard serving are later phases.
 
 ## Configuration
 
@@ -49,11 +51,11 @@ Forge mutation adapters, relay consumption, host reconciliation, agent execution
 }
 ```
 
-The parser rejects duplicate identifiers, unresolved source/action/secret references, unsupported action kinds, malformed values, and secret values. A GitHub source uses `provider: "github"`, `observationModes: ["poll"]`, and may set `pollIntervalMs`; the default is `300000`. The normalized configuration contains explicit `undefined` values for omitted optional fields.
+The parser rejects duplicate identifiers, unresolved source/action/secret references, unsupported action kinds, malformed values, and secret values. A GitHub source uses `provider: "github"`, `observationModes: ["poll"]`, and may set `pollIntervalMs`; the default is `300000`. A GitHub workflow action uses `kind: "workflow-dispatch"`, `provider: "github"`, `repository`, `workflow`, `ref`, bounded string `inputs`, and a required `secretRef`. Input values may use `${event.sha}`, `${event.repository}`, `${event.ref}`, and related event placeholders. The JSON Schema supplies structural/code-point checks only; `parseConfig` is authoritative for UTF-8 byte limits on workflow fields, input keys and values, and aggregate serialized inputs, so schema-valid Unicode can still fail runtime validation. The normalized configuration contains explicit `undefined` values for omitted optional fields.
 
 ## Injected GitHub provider
 
-`GitHubSourceProvider` is the read-only source seam. Its `poll` method receives the configured repository/ref and the last durable conditional cursor, then returns a normalized branch SHA, required-check policy, and check runs. Tests and deployments provide this adapter; Conduit does not access GitHub credentials itself. A successful check run for another SHA cannot make the watched revision green.
+`GitHubSourceProvider` is the read-only source seam. Its `poll` method receives the configured repository/ref and the last durable conditional cursor, then returns a normalized branch SHA, required-check policy, and check runs. `GitHubWorkflowProvider` is the injected mutation seam for workflow discovery, dispatch, and uncertain-dispatch reconciliation. Tests and deployments provide these adapters; Conduit does not access GitHub credentials itself. A successful check run for another SHA cannot make the watched revision green.
 
 ## Operator CLI
 
@@ -86,10 +88,14 @@ Run queued work later or inspect the complete effective configuration and ledger
 
 ```sh
 bun run src/cli.ts run --config examples/bootstrap.config.json --database .conduit.sqlite
+# For workflow actions, inject the provider and execution-time secret resolver modules.
+bun run src/cli.ts run --config examples/github-workflow.config.json --database .conduit.sqlite \
+  --workflow-provider-module ./github-workflow-provider.ts \
+  --secret-resolver-module ./secret-resolver.ts
 bun run src/cli.ts inspect --config examples/bootstrap.config.json --database .conduit.sqlite
 ```
 
-The inspect projection shows secret references by name and never resolves or prints secret values. Source cursor snapshots expose only presence flags for opaque conditional values, never their contents. Receipt `observedAt` values must use the ISO-8601 date-time form `YYYY-MM-DDTHH:mm:ss[.fraction](Z|+/-HH:MM)`; timezone offsets such as `+05:30` are accepted.
+The inspect projection shows secret references by name and never resolves or prints secret values. Action snapshots expose the latest external-effect classification (`not-sent`, `sent`, or `unknown`) without retaining credentials. Read-only inspection does not claim the writer-process lease. Source cursor snapshots expose only presence flags for opaque conditional values, never their contents. Receipt `observedAt` values must use the ISO-8601 date-time form `YYYY-MM-DDTHH:mm:ss[.fraction](Z|+/-HH:MM)`; timezone offsets such as `+05:30` are accepted.
 
 ## Development
 

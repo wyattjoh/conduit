@@ -19,6 +19,7 @@ import type {
   EventState,
   GitHubPollResponse,
   GitHubSourceProvider,
+  GitHubWorkflowProvider,
   IngestionResult,
   JsonObject,
   ObservationMode,
@@ -29,8 +30,9 @@ import type {
   SourcePollResult,
   SourceProvider,
   SourceReceipt,
+  SecretResolver,
 } from "./types.ts";
-import { RecordingActionExecutor } from "./executors.ts";
+import { DefaultActionExecutor } from "./executors.ts";
 
 const DEFAULT_LEASE_DURATION_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -50,6 +52,10 @@ export interface ConduitApplicationOptions {
   readonly executor: ActionExecutor | undefined;
   /** Injected GitHub polling boundary, or undefined when polling is not used. */
   readonly githubProvider: GitHubSourceProvider | undefined;
+  /** Injected GitHub workflow mutation boundary, or undefined when workflow actions are not used. */
+  readonly githubWorkflowProvider: GitHubWorkflowProvider | undefined;
+  /** Runtime named-secret resolver, or undefined when workflow actions are not used. */
+  readonly secretResolver: SecretResolver | undefined;
   /** Injectable current-time function, or undefined for the system clock. */
   readonly now: Clock | undefined;
   /** Lease duration in milliseconds, or undefined for the bootstrap default. */
@@ -60,6 +66,8 @@ export interface ConduitApplicationOptions {
   readonly retryBaseDelayMs: number | undefined;
   /** Maximum retained outcome size in bytes, or undefined for the bootstrap default. */
   readonly maxOutcomeBytes: number | undefined;
+  /** Whether this application owns the database process lease, or undefined for true. */
+  readonly acquireProcessLease: boolean | undefined;
 }
 
 /**
@@ -75,11 +83,14 @@ export function defaultApplicationOptions(
     databasePath,
     executor: undefined,
     githubProvider: undefined,
+    githubWorkflowProvider: undefined,
+    secretResolver: undefined,
     now: undefined,
     leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
     retryBaseDelayMs: DEFAULT_RETRY_BASE_DELAY_MS,
     maxOutcomeBytes: DEFAULT_MAX_OUTCOME_BYTES,
+    acquireProcessLease: true,
   };
 }
 
@@ -236,11 +247,21 @@ export class ConduitApplication {
       throw new RangeError("databasePath must be a non-empty string");
     }
 
+    const now = options.now ?? (() => new Date());
     this.config = config;
-    this.ledger = new EventLedger(options.databasePath);
-    this.executor = options.executor ?? new RecordingActionExecutor();
+    this.ledger = new EventLedger(
+      options.databasePath,
+      now,
+      options.acquireProcessLease ?? true,
+    );
+    this.executor =
+      options.executor ??
+      new DefaultActionExecutor(
+        options.githubWorkflowProvider,
+        options.secretResolver,
+      );
     this.githubProvider = options.githubProvider;
-    this.now = options.now ?? (() => new Date());
+    this.now = now;
     this.leaseDurationMs = positiveIntegerOrDefault(
       options.leaseDurationMs,
       DEFAULT_LEASE_DURATION_MS,
@@ -623,21 +644,53 @@ export class ConduitApplication {
     }
 
     let executionResult: ActionExecutionResult;
+    let leaseHeartbeatLost = false;
+    const heartbeatInterval = setInterval(
+      () => {
+        try {
+          this.ledger.renewActionLease(
+            claim,
+            this.currentTime(),
+            this.leaseDurationMs,
+          );
+        } catch {
+          leaseHeartbeatLost = true;
+        }
+      },
+      Math.max(1, Math.floor(this.leaseDurationMs / 3)),
+    );
     try {
-      executionResult = await this.executor.execute({
-        planId: claim.planId,
-        attemptId: claim.attemptId,
-        event: claim.event,
-        action: claim.action,
-        input: claim.input,
-        startedAt: claim.startedAt,
-      });
-    } catch (error) {
+      try {
+        executionResult = await this.executor.execute({
+          planId: claim.planId,
+          attemptId: claim.attemptId,
+          event: claim.event,
+          action: claim.action,
+          input: claim.input,
+          startedAt: claim.startedAt,
+          recovery: claim.recovery,
+          previousOutcome: claim.previousOutcome,
+        });
+      } catch (error) {
+        executionResult = {
+          status: "failed",
+          summary: errorMessage(error),
+          evidence: undefined,
+          externalId: undefined,
+          externalEffect: "unknown",
+        };
+      }
+    } finally {
+      clearInterval(heartbeatInterval);
+    }
+
+    if (leaseHeartbeatLost) {
       executionResult = {
         status: "failed",
-        summary: errorMessage(error),
-        evidence: undefined,
-        externalId: undefined,
+        summary: "Action lease was lost during execution",
+        evidence: { reason: "lease-lost" },
+        externalId: executionResult.externalId,
+        externalEffect: "unknown",
       };
     }
 

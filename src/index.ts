@@ -14,12 +14,22 @@ export {
 } from "./application.ts";
 export {
   GitHubProviderError,
+  GitHubWorkflowProviderError,
   classifyGitHubProviderError,
+  classifyGitHubWorkflowProviderError,
   githubRevisionState,
   isGitHubRevisionGreen,
   parseGitHubPollResponse,
+  parseGitHubWorkflowLookupResponse,
+  parseGitHubWorkflowDispatchResponse,
+  parseGitHubWorkflowReconciliationResponse,
 } from "./github.ts";
-export { RecordingActionExecutor } from "./executors.ts";
+export type { GitHubWorkflowErrorKind } from "./github.ts";
+export {
+  DefaultActionExecutor,
+  GitHubWorkflowDispatchExecutor,
+  RecordingActionExecutor,
+} from "./executors.ts";
 export {
   EventLedger,
   LeaseLostError,
@@ -35,6 +45,7 @@ export type {
   ActionConfig,
   ActionExecutionRequest,
   ActionExecutionResult,
+  ActionExternalEffect,
   ActionExecutionStatus,
   ActionExecutor,
   ActionOutcome,
@@ -55,6 +66,15 @@ export type {
   GitHubPollRequest,
   GitHubPollResponse,
   GitHubSourceProvider,
+  GitHubWorkflowDispatchActionConfig,
+  RecordActionConfig,
+  GitHubWorkflowDispatchRequest,
+  GitHubWorkflowDispatchResponse,
+  GitHubWorkflowLookupRequest,
+  GitHubWorkflowLookupResponse,
+  GitHubWorkflowProvider,
+  GitHubWorkflowReconciliationRequest,
+  GitHubWorkflowReconciliationResponse,
   IngestionResult,
   JsonObject,
   JsonPrimitive,
@@ -75,4 +95,6 @@ export type {
   SourcePollResult,
   SourceProvider,
   SourceReceipt,
+  SecretResolver,
+  WorkflowInputs,
 } from "./types.ts";

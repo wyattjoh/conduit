@@ -6,6 +6,7 @@ import { runCli } from "../src/cli.ts";
 import {
   ConduitApplication,
   ConfigValidationError,
+  EventLedger,
   GitHubProviderError,
   ReceiptValidationError,
   RecordingActionExecutor,
@@ -19,6 +20,8 @@ import {
   type GitHubPollResponse,
   type GitHubSourceProvider,
   type PollTimer,
+  type SourceCursor,
+  type SourcePollError,
   type SourceReceipt,
 } from "../src/index.ts";
 
@@ -179,6 +182,9 @@ function makeOptions(
     retryBaseDelayMs: 10,
     maxOutcomeBytes: 512,
     githubProvider,
+    githubWorkflowProvider: undefined,
+    secretResolver: undefined,
+    acquireProcessLease: true,
   };
 }
 
@@ -191,6 +197,66 @@ afterEach(async () => {
 });
 
 describe("github polling", () => {
+  test("rejects cursor writes from a stale process lease owner", async () => {
+    const databasePath = await makeTemporaryDatabase();
+    const initialTime = new Date("2026-09-13T12:00:00.000Z");
+    const staleCursor: SourceCursor = {
+      sourceId: "github-upstream",
+      provider: "github",
+      repository: "example/devenv-agents",
+      ref: "refs/heads/main",
+      providerCursor: "cursor-1",
+      headSha: "sha-1",
+      etag: "etag-1",
+      lastModified: "modified-1",
+      lastSuccessfulPollAt: initialTime.toISOString(),
+      lastPolledAt: initialTime.toISOString(),
+      lastError: undefined,
+    };
+    const notModifiedCursor: SourceCursor = {
+      ...staleCursor,
+      providerCursor: "cursor-2",
+      lastPolledAt: "2026-09-13T12:00:31.000Z",
+    };
+    const pollError: SourcePollError = {
+      kind: "unavailable",
+      message: "provider unavailable",
+      retryable: true,
+      statusCode: 503,
+      occurredAt: "2026-09-13T12:00:32.000Z",
+    };
+    const errorCursor: SourceCursor = {
+      ...staleCursor,
+      lastPolledAt: "2026-09-13T12:00:32.000Z",
+      lastError: pollError,
+    };
+    const staleLedger = new EventLedger(databasePath, () => initialTime);
+    staleLedger.recordSourceCursor(staleCursor);
+
+    const replacementTime = new Date(initialTime.getTime() + 31_000);
+    const replacementLedger = new EventLedger(
+      databasePath,
+      () => replacementTime,
+    );
+
+    expect(() => staleLedger.recordSourceCursor(notModifiedCursor)).toThrow(
+      "process lease was lost",
+    );
+    expect(() => staleLedger.recordSourceCursor(errorCursor)).toThrow(
+      "process lease was lost",
+    );
+    staleLedger.close();
+
+    expect(replacementLedger.getSourceCursor("github-upstream")).toEqual(
+      staleCursor,
+    );
+    replacementLedger.recordSourceCursor(notModifiedCursor);
+    expect(
+      replacementLedger.getSourceCursor("github-upstream")?.providerCursor,
+    ).toBe("cursor-2");
+    replacementLedger.close();
+  });
+
   test("polls the configured main revision and records a green event", async () => {
     const databasePath = await makeTemporaryDatabase();
     const requests: GitHubPollRequest[] = [];
@@ -786,7 +852,11 @@ describe("github polling", () => {
         "--source",
         "github-upstream",
       ],
-      { githubProvider: provider },
+      {
+        githubProvider: provider,
+        githubWorkflowProvider: undefined,
+        secretResolver: undefined,
+      },
     );
     const application = new ConduitApplication(
       makeGitHubConfig(),
@@ -1006,6 +1076,7 @@ describe("durable routed actions", () => {
           summary: "recorded later action",
           evidence: undefined,
           externalId: undefined,
+          externalEffect: "sent",
         };
       },
     };
@@ -1206,6 +1277,7 @@ describe("durable routed actions", () => {
           summary: "x".repeat(10_000),
           evidence: { payload: "y".repeat(10_000) },
           externalId: "external-id",
+          externalEffect: "sent",
         };
       },
     };

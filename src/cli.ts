@@ -8,6 +8,8 @@ import {
   loadConfig,
   parseSourceReceipt,
   type GitHubSourceProvider,
+  type GitHubWorkflowProvider,
+  type SecretResolver,
 } from "./index.ts";
 
 /**
@@ -16,6 +18,10 @@ import {
 export interface CliDependencies {
   /** Injected GitHub polling provider, or undefined when polling is unavailable. */
   readonly githubProvider: GitHubSourceProvider | undefined;
+  /** Injected GitHub workflow provider, or undefined when dispatch is unavailable. */
+  readonly githubWorkflowProvider: GitHubWorkflowProvider | undefined;
+  /** Runtime named-secret resolver, or undefined when dispatch is unavailable. */
+  readonly secretResolver: SecretResolver | undefined;
 }
 
 /**
@@ -27,7 +33,11 @@ export interface CliDependencies {
  */
 export async function runCli(
   argv: readonly string[],
-  dependencies: CliDependencies = { githubProvider: undefined },
+  dependencies: CliDependencies = {
+    githubProvider: undefined,
+    githubWorkflowProvider: undefined,
+    secretResolver: undefined,
+  },
 ): Promise<number> {
   const [command, ...argumentsAfterCommand] = argv;
   try {
@@ -35,13 +45,13 @@ export async function runCli(
       return runValidate(argumentsAfterCommand);
     }
     if (command === "ingest") {
-      return await runIngest(argumentsAfterCommand);
+      return await runIngest(argumentsAfterCommand, dependencies);
     }
     if (command === "poll") {
       return await runPoll(argumentsAfterCommand, dependencies);
     }
     if (command === "run") {
-      return await runActions(argumentsAfterCommand);
+      return await runActions(argumentsAfterCommand, dependencies);
     }
     if (command === "inspect") {
       return runInspect(argumentsAfterCommand);
@@ -68,23 +78,62 @@ if (import.meta.main) {
 async function loadCliDependencies(
   argv: readonly string[],
 ): Promise<CliDependencies> {
-  if (argv[0] !== "poll") {
-    return { githubProvider: undefined };
+  const command = argv[0];
+  let githubProvider: GitHubSourceProvider | undefined;
+  let githubWorkflowProvider: GitHubWorkflowProvider | undefined;
+  let secretResolver: SecretResolver | undefined;
+
+  if (command === "poll") {
+    const modulePath = flag(argv, "--provider-module");
+    if (modulePath !== undefined) {
+      const loaded = await loadModule(modulePath);
+      const provider = loaded.githubProvider ?? loaded.default;
+      if (!isGitHubSourceProvider(provider)) {
+        throw new Error(
+          `provider module ${modulePath} must export a GitHubSourceProvider as 'githubProvider' or default`,
+        );
+      }
+      githubProvider = provider;
+    }
   }
-  const modulePath = flag(argv, "--provider-module");
-  if (modulePath === undefined) {
-    return { githubProvider: undefined };
+
+  if (command === "ingest" || command === "run") {
+    const modulePath = flag(argv, "--workflow-provider-module");
+    if (modulePath !== undefined) {
+      const loaded = await loadModule(modulePath);
+      const provider = loaded.githubWorkflowProvider ?? loaded.default;
+      if (!isGitHubWorkflowProvider(provider)) {
+        throw new Error(
+          `workflow provider module ${modulePath} must export a GitHubWorkflowProvider as 'githubWorkflowProvider' or default`,
+        );
+      }
+      githubWorkflowProvider = provider;
+    }
+    const resolverModulePath = flag(argv, "--secret-resolver-module");
+    if (resolverModulePath !== undefined) {
+      const loaded = await loadModule(resolverModulePath);
+      const resolver = loaded.secretResolver ?? loaded.default;
+      if (!isSecretResolver(resolver)) {
+        throw new Error(
+          `secret resolver module ${resolverModulePath} must export a SecretResolver as 'secretResolver' or default`,
+        );
+      }
+      secretResolver = resolver;
+    }
   }
-  const loaded = (await import(
-    pathToFileURL(resolve(modulePath)).href
-  )) as Record<string, unknown>;
-  const provider = loaded.githubProvider ?? loaded.default;
-  if (!isGitHubSourceProvider(provider)) {
-    throw new Error(
-      `provider module ${modulePath} must export a GitHubSourceProvider as 'githubProvider' or default`,
-    );
-  }
-  return { githubProvider: provider };
+
+  return {
+    githubProvider,
+    githubWorkflowProvider,
+    secretResolver,
+  };
+}
+
+async function loadModule(path: string): Promise<Record<string, unknown>> {
+  return (await import(pathToFileURL(resolve(path)).href)) as Record<
+    string,
+    unknown
+  >;
 }
 
 function isGitHubSourceProvider(value: unknown): value is GitHubSourceProvider {
@@ -93,6 +142,31 @@ function isGitHubSourceProvider(value: unknown): value is GitHubSourceProvider {
     value !== null &&
     "poll" in value &&
     typeof value.poll === "function"
+  );
+}
+
+function isGitHubWorkflowProvider(
+  value: unknown,
+): value is GitHubWorkflowProvider {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  return (
+    "getWorkflow" in value &&
+    typeof value.getWorkflow === "function" &&
+    "dispatch" in value &&
+    typeof value.dispatch === "function" &&
+    "reconcile" in value &&
+    typeof value.reconcile === "function"
+  );
+}
+
+function isSecretResolver(value: unknown): value is SecretResolver {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "resolve" in value &&
+    typeof value.resolve === "function"
   );
 }
 
@@ -120,7 +194,10 @@ function runValidate(argv: readonly string[]): number {
   return 0;
 }
 
-async function runIngest(argv: readonly string[]): Promise<number> {
+async function runIngest(
+  argv: readonly string[],
+  dependencies: CliDependencies,
+): Promise<number> {
   const config = loadConfig(requiredFlag(argv, "--config"));
   const databasePath = flag(argv, "--database") ?? ".conduit.sqlite";
   const receipt = parseSourceReceipt(
@@ -128,6 +205,12 @@ async function runIngest(argv: readonly string[]): Promise<number> {
   );
   const application = new ConduitApplication(config, {
     ...defaultApplicationOptions(databasePath),
+    ...(dependencies.githubWorkflowProvider === undefined
+      ? {}
+      : { githubWorkflowProvider: dependencies.githubWorkflowProvider }),
+    ...(dependencies.secretResolver === undefined
+      ? {}
+      : { secretResolver: dependencies.secretResolver }),
   });
   try {
     const ingestion = application.ingestReceipt(receipt);
@@ -181,11 +264,20 @@ async function runPoll(
   return 0;
 }
 
-async function runActions(argv: readonly string[]): Promise<number> {
+async function runActions(
+  argv: readonly string[],
+  dependencies: CliDependencies,
+): Promise<number> {
   const config = loadConfig(requiredFlag(argv, "--config"));
   const databasePath = flag(argv, "--database") ?? ".conduit.sqlite";
   const application = new ConduitApplication(config, {
     ...defaultApplicationOptions(databasePath),
+    ...(dependencies.githubWorkflowProvider === undefined
+      ? {}
+      : { githubWorkflowProvider: dependencies.githubWorkflowProvider }),
+    ...(dependencies.secretResolver === undefined
+      ? {}
+      : { secretResolver: dependencies.secretResolver }),
   });
   try {
     const runs = await application.runPendingActions();
@@ -201,6 +293,7 @@ function runInspect(argv: readonly string[]): number {
   const databasePath = flag(argv, "--database") ?? ".conduit.sqlite";
   const application = new ConduitApplication(config, {
     ...defaultApplicationOptions(databasePath),
+    acquireProcessLease: false,
   });
   try {
     console.log(JSON.stringify(application.inspect(), null, 2));
@@ -251,9 +344,9 @@ function readJsonFile(path: string): unknown {
 function printUsage(): void {
   console.error(`Usage:
   conduit validate --config <path>
-  conduit ingest --config <path> --receipt <path> [--database <path>] [--run]
+  conduit ingest --config <path> --receipt <path> [--database <path>] [--run] [--workflow-provider-module <path>] [--secret-resolver-module <path>]
   conduit poll --config <path> [--source <id>] [--database <path>] [--provider-module <path>] [--watch]
-  conduit run --config <path> [--database <path>]
+  conduit run --config <path> [--database <path>] [--workflow-provider-module <path>] [--secret-resolver-module <path>]
   conduit inspect --config <path> [--database <path>]`);
 }
 

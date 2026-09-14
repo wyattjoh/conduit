@@ -30,12 +30,12 @@ A **route** is a declarative rule that selects actions when a receipt matches a 
 
 ## Action plan
 
-An **action plan** is the durable intention to execute one configured action for one canonical event. Its identity is stable across repeated observations.
+An **action plan** is the durable intention to execute one configured action for one canonical event. Its identity is stable across repeated observations. A workflow-dispatch plan snapshots its target, ref, and bounded string inputs while retaining only a named secret reference.
 
 ## Attempt
 
-An **attempt** is one leased execution of an action plan. Attempts record ownership and expiration separately from the action plan's terminal result.
+An **attempt** is one leased execution of an action plan. The SQLite ledger also grants one writer-process lease, and active action leases are renewed while external work is in flight. Attempts record ownership and expiration separately from the action plan's terminal result. An attempt also records whether its provider-side effect is `not-sent`, `sent`, or `unknown`; an expired or uncertain attempt must be reconciled before another workflow dispatch.
 
 ## Outcome
 
-An **outcome** is the bounded evidence returned by an action executor. It explains whether the action succeeded, failed, or became blocked.
+An **outcome** is the bounded evidence returned by an action executor. It explains whether the action succeeded, failed, or became blocked, and may include a provider run identity without including credentials. Workflow dispatch credentials are resolved only at execution time.

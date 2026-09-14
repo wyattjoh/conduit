@@ -107,6 +107,9 @@ export function planReceipt(
       sha: event.sha,
       state: event.state,
       actionId: action.id,
+      ...(action.kind === "workflow-dispatch"
+        ? { workflowInputs: action.inputs }
+        : {}),
     },
   }));
 

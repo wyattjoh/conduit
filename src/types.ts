@@ -83,9 +83,22 @@ export interface SourcePollError {
 export type EventState = "green" | "not-green";
 
 /**
- * Action kinds supported by the bootstrap phase.
+ * Describes the provider-side effect of an action attempt.
+ *
+ * `unknown` is durable evidence that a request may have reached the provider and must be
+ * reconciled before Conduit sends another request.
  */
-export type ActionKind = "record";
+export type ActionExternalEffect = "not-sent" | "sent" | "unknown";
+
+/**
+ * Action kinds supported by the portable runtime.
+ */
+export type ActionKind = "record" | "workflow-dispatch";
+
+/**
+ * Bounded string values sent as workflow-dispatch inputs.
+ */
+export type WorkflowInputs = Readonly<Record<string, string>>;
 
 /**
  * A named secret reference. The value is resolved by deployment configuration, never by
@@ -306,11 +319,11 @@ export interface RouteConfig {
 /**
  * Configuration for the recording action used by the bootstrap phase.
  */
-export interface ActionConfig {
+export interface RecordActionConfig {
   /** Stable action identifier. */
   readonly id: string;
   /** Action implementation selected by the executor registry. */
-  readonly kind: ActionKind;
+  readonly kind: "record";
   /** Human-readable label included in the bounded terminal outcome. */
   readonly label: string;
   /** Named credential reference, if the action needs one. */
@@ -318,6 +331,39 @@ export interface ActionConfig {
   /** Maximum number of UTF-8 bytes retained for this action's outcome. */
   readonly maxOutcomeBytes: number;
 }
+
+/**
+ * Configuration for a GitHub workflow-dispatch action.
+ */
+export interface GitHubWorkflowDispatchActionConfig {
+  /** Stable action identifier. */
+  readonly id: string;
+  /** Workflow-dispatch action kind. */
+  readonly kind: "workflow-dispatch";
+  /** Human-readable label included in the bounded terminal outcome. */
+  readonly label: string;
+  /** Forge provider that owns the target workflow. */
+  readonly provider: "github";
+  /** Repository receiving the workflow dispatch. */
+  readonly repository: string;
+  /** Workflow file name or provider workflow identifier. */
+  readonly workflow: string;
+  /** Ref from which the workflow is dispatched. */
+  readonly ref: string;
+  /** Bounded string inputs, with event placeholders resolved at execution time. */
+  readonly inputs: WorkflowInputs;
+  /** Named credential reference resolved only while executing the action. */
+  readonly secretRef: string;
+  /** Maximum number of UTF-8 bytes retained for this action's outcome. */
+  readonly maxOutcomeBytes: number;
+}
+
+/**
+ * Union of action configurations understood by the router and executors.
+ */
+export type ActionConfig =
+  | RecordActionConfig
+  | GitHubWorkflowDispatchActionConfig;
 
 /**
  * The normalized, versioned configuration consumed by the application.
@@ -390,6 +436,116 @@ export interface CanonicalEvent {
 }
 
 /**
+ * Request used to verify that a configured GitHub workflow exists.
+ */
+export interface GitHubWorkflowLookupRequest {
+  /** Repository containing the workflow. */
+  readonly repository: string;
+  /** Workflow file name or provider workflow identifier. */
+  readonly workflow: string;
+  /** Ref from which the workflow will be dispatched. */
+  readonly ref: string;
+  /** Credential resolved for this provider read. */
+  readonly credential: string;
+}
+
+/**
+ * Result of a GitHub workflow existence check.
+ */
+export interface GitHubWorkflowLookupResponse {
+  /** Whether the requested workflow exists and is dispatchable. */
+  readonly exists: boolean;
+}
+
+/**
+ * Runtime-only request sent to a GitHub workflow-dispatch provider.
+ *
+ * The credential is intentionally present only at this execution boundary. It must never be
+ * copied into action configuration, input snapshots, outcomes, or logs.
+ */
+export interface GitHubWorkflowDispatchRequest {
+  /** Durable action-plan identifier used as a stable reconciliation key. */
+  readonly planId: string;
+  /** Durable attempt identifier for correlation at the provider boundary. */
+  readonly attemptId: string;
+  /** Canonical event that triggered the workflow. */
+  readonly event: CanonicalEvent;
+  /** Repository receiving the dispatch. */
+  readonly repository: string;
+  /** Workflow file name or provider workflow identifier. */
+  readonly workflow: string;
+  /** Ref from which the workflow is dispatched. */
+  readonly ref: string;
+  /** Resolved bounded workflow inputs. */
+  readonly inputs: WorkflowInputs;
+  /** Stable key used to reconcile an uncertain request. */
+  readonly idempotencyKey: string;
+  /** Credential resolved only for this provider call. */
+  readonly credential: string;
+}
+
+/**
+ * Runtime-only request used to reconcile a possibly transmitted GitHub workflow dispatch.
+ */
+export interface GitHubWorkflowReconciliationRequest
+  extends GitHubWorkflowDispatchRequest {
+  /** External run identity retained by a prior attempt, when available. */
+  readonly externalId: string | undefined;
+}
+
+/**
+ * Result returned by a GitHub workflow-dispatch provider.
+ */
+export interface GitHubWorkflowDispatchResponse {
+  /** Whether the provider knows that the request was sent. */
+  readonly effect: ActionExternalEffect;
+  /** Provider run or request identity, when available. */
+  readonly externalId: string | undefined;
+}
+
+/**
+ * Result returned when reconciling a possibly transmitted GitHub workflow dispatch.
+ */
+export interface GitHubWorkflowReconciliationResponse {
+  /** Whether a matching external workflow run was found, absent, or remains uncertain. */
+  readonly status: "found" | "not-found" | "unknown";
+  /** Provider run or request identity, when available. */
+  readonly externalId: string | undefined;
+}
+
+/**
+ * Injected GitHub mutation boundary used by workflow-dispatch actions.
+ *
+ * The provider must implement discovery, dispatch, and reconciliation so Conduit can verify the
+ * target and recover safely from an uncertain external effect.
+ */
+export interface GitHubWorkflowProvider {
+  /** Confirm that the target workflow exists before sending a mutation. */
+  readonly getWorkflow: (
+    request: GitHubWorkflowLookupRequest,
+  ) => Promise<GitHubWorkflowLookupResponse>;
+  /** Send one workflow dispatch request. */
+  readonly dispatch: (
+    request: GitHubWorkflowDispatchRequest,
+  ) => Promise<GitHubWorkflowDispatchResponse>;
+  /** Reconcile a request whose external effect may be uncertain. */
+  readonly reconcile: (
+    request: GitHubWorkflowReconciliationRequest,
+  ) => Promise<GitHubWorkflowReconciliationResponse>;
+}
+
+/**
+ * Runtime secret lookup boundary.
+ *
+ * Implementations resolve a named credential from deployment-time injection. The returned value
+ * must be used only for the provider call that requested it.
+ */
+export interface SecretResolver {
+  /** Resolve one configured secret name at action execution time. */
+  resolve(secretRef: string): Promise<string>;
+}
+
+/**
  * Durable action-plan lifecycle state.
  */
 export type ActionPlanStatus =
@@ -416,6 +572,8 @@ export interface ActionOutcome {
   readonly evidence: JsonObject | undefined;
   /** Provider or action-specific identifier, if one exists. */
   readonly externalId: string | undefined;
+  /** Provider-side effect classification, when the action has one. */
+  readonly externalEffect: ActionExternalEffect | undefined;
   /** Timestamp at which the terminal result was recorded. */
   readonly finishedAt: string;
 }
@@ -436,6 +594,10 @@ export interface ActionExecutionRequest {
   readonly input: JsonObject;
   /** Current execution timestamp. */
   readonly startedAt: string;
+  /** Whether the preceding attempt may have reached the provider. */
+  readonly recovery: boolean;
+  /** Last attempt outcome available while recovering, if any. */
+  readonly previousOutcome: ActionOutcome | undefined;
 }
 
 /**
@@ -450,6 +612,8 @@ export interface ActionExecutionResult {
   readonly evidence: JsonObject | undefined;
   /** Provider or action-specific identifier, if one exists. */
   readonly externalId: string | undefined;
+  /** Provider-side effect classification, when known. */
+  readonly externalEffect: ActionExternalEffect | undefined;
 }
 
 /**
@@ -505,6 +669,10 @@ export interface ClaimedAction extends PlannedAction {
   readonly leaseId: string;
   /** Timestamp at which the attempt started. */
   readonly startedAt: string;
+  /** Whether the preceding attempt may have reached the provider. */
+  readonly recovery: boolean;
+  /** Last attempt outcome available while recovering, if any. */
+  readonly previousOutcome: ActionOutcome | undefined;
 }
 
 /**
@@ -533,6 +701,8 @@ export interface ActionRunResult {
   readonly status: "succeeded" | "retrying" | "failed" | "blocked";
   /** Terminal outcome, or undefined while retrying. */
   readonly outcome: ActionOutcome | undefined;
+  /** External-effect classification for this attempt. */
+  readonly externalEffect: ActionExternalEffect;
 }
 
 /**
@@ -573,6 +743,8 @@ export interface ActionSnapshot {
   readonly leaseId: string | undefined;
   /** Lease expiration while running, otherwise undefined. */
   readonly leaseExpiresAt: string | undefined;
+  /** External-effect classification from the latest attempt, if one exists. */
+  readonly lastExternalEffect: ActionExternalEffect | undefined;
   /** Last bounded terminal outcome, otherwise undefined. */
   readonly outcome: ActionOutcome | undefined;
   /** Timestamp when the plan was created. */

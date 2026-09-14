@@ -1,4 +1,12 @@
-import { EventLedger } from "./ledger.ts";
+import { randomUUID } from "node:crypto";
+import { DEFAULT_POLL_INTERVAL_MS } from "./config.ts";
+import { EventLedger, sourceCursorSnapshot } from "./ledger.ts";
+import {
+  classifyGitHubProviderError,
+  GitHubProviderError,
+  githubRevisionState,
+  parseGitHubPollResponse,
+} from "./github.ts";
 import { planReceipt } from "./routing.ts";
 import type {
   ActionExecutionResult,
@@ -9,8 +17,16 @@ import type {
   Clock,
   ConduitConfig,
   EventState,
+  GitHubPollResponse,
+  GitHubSourceProvider,
   IngestionResult,
   JsonObject,
+  ObservationMode,
+  PollingHandle,
+  PollTimer,
+  SourceConfig,
+  SourceCursor,
+  SourcePollResult,
   SourceProvider,
   SourceReceipt,
 } from "./types.ts";
@@ -32,6 +48,8 @@ export interface ConduitApplicationOptions {
   readonly databasePath: string;
   /** Action implementation used for leased plans, or undefined for the recording adapter. */
   readonly executor: ActionExecutor | undefined;
+  /** Injected GitHub polling boundary, or undefined when polling is not used. */
+  readonly githubProvider: GitHubSourceProvider | undefined;
   /** Injectable current-time function, or undefined for the system clock. */
   readonly now: Clock | undefined;
   /** Lease duration in milliseconds, or undefined for the bootstrap default. */
@@ -56,6 +74,7 @@ export function defaultApplicationOptions(
   return {
     databasePath,
     executor: undefined,
+    githubProvider: undefined,
     now: undefined,
     leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
@@ -65,7 +84,7 @@ export function defaultApplicationOptions(
 }
 
 /**
- * A malformed or mismatched synthetic receipt rejected before it reaches the ledger.
+ * A malformed or mismatched source receipt rejected before it reaches the ledger.
  */
 export class ReceiptValidationError extends Error {
   /** Individual receipt validation messages. */
@@ -153,17 +172,41 @@ export function parseSourceReceipt(document: unknown): SourceReceipt {
 }
 
 /**
+ * Error raised when a requested source cannot be polled by the application.
+ */
+export class SourcePollValidationError extends Error {
+  /** Individual source-poll validation messages. */
+  readonly issues: readonly string[];
+
+  /**
+   * Create a source-poll validation error.
+   *
+   * @param issues Validation messages collected before provider access.
+   */
+  constructor(issues: readonly string[]) {
+    super(
+      `Invalid source poll:\n${issues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+    this.name = "SourcePollValidationError";
+    this.issues = issues;
+  }
+}
+
+/**
  * Portable Conduit application coordinating configuration, routing, and durable execution.
  */
 export class ConduitApplication {
   private readonly config: ConduitConfig;
   private readonly ledger: EventLedger;
   private readonly executor: ActionExecutor;
+  private readonly githubProvider: GitHubSourceProvider | undefined;
   private readonly now: Clock;
   private readonly leaseDurationMs: number;
   private readonly maxAttempts: number;
   private readonly retryBaseDelayMs: number;
   private readonly maxOutcomeBytes: number;
+  private readonly pollQueues = new Map<string, Promise<void>>();
+  private pollInProgress = false;
 
   /**
    * Open an application against a durable SQLite ledger.
@@ -196,6 +239,7 @@ export class ConduitApplication {
     this.config = config;
     this.ledger = new EventLedger(options.databasePath);
     this.executor = options.executor ?? new RecordingActionExecutor();
+    this.githubProvider = options.githubProvider;
     this.now = options.now ?? (() => new Date());
     this.leaseDurationMs = positiveIntegerOrDefault(
       options.leaseDurationMs,
@@ -230,7 +274,7 @@ export class ConduitApplication {
    * @throws ReceiptValidationError when the receipt does not match its configured source.
    */
   ingestReceipt(receipt: SourceReceipt): IngestionResult {
-    this.validateReceipt(receipt);
+    this.validateReceipt(receipt, "synthetic");
     const receivedAt = this.currentTime();
     const eventAndPlans =
       receipt.state === "green"
@@ -242,6 +286,314 @@ export class ConduitApplication {
       eventAndPlans?.plans ?? [],
       receivedAt,
     );
+  }
+
+  /**
+   * Poll one configured GitHub source and persist its observation and cursor atomically.
+   *
+   * The injected provider must return the branch head and required-check results for one
+   * relevant revision. Only successful required checks belonging to that exact SHA produce a
+   * green canonical event. Provider and response failures are retained as bounded source health
+   * evidence while the last successful cursor remains available for the next request. Calls for
+   * the same source are serialized across manual and scheduled pollers so each provider request
+   * observes the cursor persisted by the preceding call.
+   *
+   * @param sourceId Configured GitHub source identifier.
+   * @returns Poll outcome, durable cursor, and optional routed-ingestion result.
+   * @throws SourcePollValidationError when the source or provider boundary is unavailable.
+   */
+  async pollGitHubSource(sourceId: string): Promise<SourcePollResult> {
+    const source = this.config.sources.find(
+      (candidate) => candidate.id === sourceId,
+    );
+    const validationIssues: string[] = [];
+    if (source === undefined) {
+      validationIssues.push(`sourceId references unknown source '${sourceId}'`);
+    } else {
+      if (source.provider !== "github") {
+        validationIssues.push(
+          `source '${source.id}' is not configured with the GitHub provider`,
+        );
+      }
+      if (!source.observationModes.includes("poll")) {
+        validationIssues.push(
+          `source '${source.id}' does not allow polling observations`,
+        );
+      }
+    }
+    if (this.githubProvider === undefined) {
+      validationIssues.push(
+        "a GitHub source provider must be injected to poll",
+      );
+    }
+    const provider = this.githubProvider;
+    if (
+      validationIssues.length > 0 ||
+      source === undefined ||
+      provider === undefined
+    ) {
+      throw new SourcePollValidationError(validationIssues);
+    }
+
+    return this.enqueueGitHubPoll(source, provider);
+  }
+
+  private enqueueGitHubPoll(
+    source: SourceConfig,
+    provider: GitHubSourceProvider,
+  ): Promise<SourcePollResult> {
+    const previous = this.pollQueues.get(source.id) ?? Promise.resolve();
+    const current = previous.then(() =>
+      this.pollGitHubSourceSerial(source, provider),
+    );
+    const settled = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pollQueues.set(source.id, settled);
+    return current.finally(() => {
+      if (this.pollQueues.get(source.id) === settled) {
+        this.pollQueues.delete(source.id);
+      }
+    });
+  }
+
+  private async pollGitHubSourceSerial(
+    source: SourceConfig,
+    provider: GitHubSourceProvider,
+  ): Promise<SourcePollResult> {
+    const polledAt = this.currentTime();
+    const polledAtIso = polledAt.toISOString();
+    const previousCursor = this.ledger.getSourceCursor(source.id);
+    let providerResponse: unknown;
+    try {
+      providerResponse = await provider.poll({
+        source,
+        cursor: previousCursor,
+      });
+    } catch (error) {
+      return this.recordPollError(source, previousCursor, error, polledAtIso);
+    }
+
+    let response: ReturnType<typeof parseGitHubPollResponse>;
+    try {
+      response = parseGitHubPollResponse(providerResponse);
+    } catch (error) {
+      return this.recordPollError(source, previousCursor, error, polledAtIso);
+    }
+
+    if (response.status === "not-modified") {
+      const cursor = this.makeSuccessfulCursor(
+        source,
+        previousCursor,
+        response,
+        previousCursor?.headSha,
+        polledAtIso,
+      );
+      const persistedCursor = this.ledger.recordSourceCursor(cursor);
+      return {
+        sourceId: source.id,
+        status: "not-modified",
+        sha: persistedCursor.headSha,
+        receiptId: undefined,
+        ingestion: undefined,
+        cursor: sourceCursorSnapshot(persistedCursor),
+        error: undefined,
+      };
+    }
+
+    const sha = response.sha;
+    if (sha === undefined) {
+      return this.recordPollError(
+        source,
+        previousCursor,
+        new GitHubProviderError(
+          "invalid-response",
+          "GitHub provider omitted the revision SHA",
+        ),
+        polledAtIso,
+      );
+    }
+    const observedAt = response.observedAt ?? polledAtIso;
+    if (!isValidDateString(observedAt)) {
+      return this.recordPollError(
+        source,
+        previousCursor,
+        new GitHubProviderError(
+          "invalid-response",
+          "GitHub provider returned an invalid observation timestamp",
+        ),
+        polledAtIso,
+      );
+    }
+
+    const state = githubRevisionState(
+      sha,
+      response.requiredChecks,
+      response.checkRuns,
+    );
+    const receipt: SourceReceipt = {
+      receiptId: `github-poll-${source.id}-${randomUUID()}`,
+      deliveryId: response.deliveryId,
+      sourceId: source.id,
+      provider: source.provider,
+      repository: source.repository,
+      ref: source.ref,
+      sha,
+      state,
+      observedAt,
+      payload: {
+        source: "github-poll",
+        requiredCheckCount: response.requiredChecks.length,
+        checkRunCount: response.checkRuns.length,
+      },
+    };
+    try {
+      this.validateReceipt(receipt, "poll");
+    } catch (error) {
+      return this.recordPollError(
+        source,
+        previousCursor,
+        new GitHubProviderError("invalid-response", errorMessage(error)),
+        polledAtIso,
+      );
+    }
+
+    const eventAndPlans =
+      state === "green"
+        ? planReceipt(this.config, receipt, polledAt)
+        : undefined;
+    const cursor = this.makeSuccessfulCursor(
+      source,
+      previousCursor,
+      response,
+      sha,
+      polledAtIso,
+    );
+    const ingestion = this.ledger.recordReceiptAndPlans(
+      receipt,
+      eventAndPlans?.event,
+      eventAndPlans?.plans ?? [],
+      polledAt,
+      cursor,
+    );
+    return {
+      sourceId: source.id,
+      status: state,
+      sha,
+      receiptId: receipt.receiptId,
+      ingestion,
+      cursor: sourceCursorSnapshot(cursor),
+      error: undefined,
+    };
+  }
+
+  /**
+   * Poll every configured GitHub source whose interval has elapsed.
+   *
+   * Sources are processed serially. A source with no cursor is due immediately; a source with a
+   * durable cursor is due only after its configured interval. Calling pollGitHubSource directly
+   * remains the immediate poll-now operation and does not wait for the interval.
+   *
+   * @returns Results for each source that was due during this call.
+   */
+  async pollDueSources(): Promise<readonly SourcePollResult[]> {
+    if (this.pollInProgress) {
+      return [];
+    }
+    this.pollInProgress = true;
+    try {
+      const now = this.currentTime();
+      const results: SourcePollResult[] = [];
+      for (const source of this.config.sources) {
+        if (
+          source.provider !== "github" ||
+          !source.observationModes.includes("poll")
+        ) {
+          continue;
+        }
+        const cursor = this.ledger.getSourceCursor(source.id);
+        if (
+          !isPollDue(
+            cursor,
+            source.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+            now,
+          )
+        ) {
+          continue;
+        }
+        results.push(await this.pollGitHubSource(source.id));
+      }
+      return results;
+    } finally {
+      this.pollInProgress = false;
+    }
+  }
+
+  /**
+   * Start a recurring, serial source-poll scheduler.
+   *
+   * The scheduler invokes an immediate due cycle and then checks due sources at the shortest
+   * configured polling interval. Provider failures are represented in poll results. Unexpected
+   * cycle failures are retained and surfaced when the returned handle is stopped.
+   *
+   * @param timer Timer boundary, or undefined to use the process timer.
+   * @returns A handle that stops future cycles and drains cycles already in flight.
+   */
+  startPolling(timer: PollTimer = systemPollTimer): PollingHandle {
+    const intervalMs = shortestPollInterval(this.config);
+    const inFlight = new Set<Promise<readonly SourcePollResult[]>>();
+    let stopped = false;
+    let stopPromise: Promise<void> | undefined;
+    let schedulerFailed = false;
+    let schedulerError: unknown;
+    const poll = (): void => {
+      if (stopped) {
+        return;
+      }
+      const cycle = this.pollDueSources();
+      inFlight.add(cycle);
+      void cycle.then(
+        () => {
+          inFlight.delete(cycle);
+        },
+        (error) => {
+          schedulerFailed = true;
+          schedulerError = error;
+          inFlight.delete(cycle);
+        },
+      );
+    };
+    const handle = timer.setInterval(poll, intervalMs);
+    poll();
+    return {
+      stop: (): Promise<void> => {
+        if (stopPromise !== undefined) {
+          return stopPromise;
+        }
+        stopped = true;
+        let timerFailed = false;
+        let timerError: unknown;
+        try {
+          timer.clearInterval(handle);
+        } catch (error) {
+          timerFailed = true;
+          timerError = error;
+        }
+        stopPromise = (async () => {
+          while (inFlight.size > 0) {
+            await Promise.allSettled([...inFlight]);
+          }
+          if (timerFailed) {
+            throw timerError;
+          }
+          if (schedulerFailed) {
+            throw schedulerError;
+          }
+        })();
+        return stopPromise;
+      },
+    };
   }
 
   /**
@@ -334,7 +686,63 @@ export class ConduitApplication {
     this.ledger.close();
   }
 
-  private validateReceipt(receipt: SourceReceipt): void {
+  private makeSuccessfulCursor(
+    source: SourceConfig,
+    previousCursor: SourceCursor | undefined,
+    response: GitHubPollResponse,
+    headSha: string | undefined,
+    polledAtIso: string,
+  ): SourceCursor {
+    const prior = matchingCursor(source, previousCursor)
+      ? previousCursor
+      : undefined;
+    return {
+      ...sourceCursorIdentity(source),
+      providerCursor: response.providerCursor ?? prior?.providerCursor,
+      headSha: headSha ?? prior?.headSha,
+      etag: response.etag ?? prior?.etag,
+      lastModified: response.lastModified ?? prior?.lastModified,
+      lastSuccessfulPollAt: polledAtIso,
+      lastPolledAt: polledAtIso,
+      lastError: undefined,
+    };
+  }
+
+  private recordPollError(
+    source: SourceConfig,
+    previousCursor: SourceCursor | undefined,
+    error: unknown,
+    polledAtIso: string,
+  ): SourcePollResult {
+    const pollError = classifyGitHubProviderError(error, polledAtIso);
+    const prior = matchingCursor(source, previousCursor)
+      ? previousCursor
+      : undefined;
+    const cursor = this.ledger.recordSourceCursor({
+      ...sourceCursorIdentity(source),
+      providerCursor: prior?.providerCursor,
+      headSha: prior?.headSha,
+      etag: prior?.etag,
+      lastModified: prior?.lastModified,
+      lastSuccessfulPollAt: prior?.lastSuccessfulPollAt,
+      lastPolledAt: polledAtIso,
+      lastError: pollError,
+    });
+    return {
+      sourceId: source.id,
+      status: "error",
+      sha: cursor.headSha,
+      receiptId: undefined,
+      ingestion: undefined,
+      cursor: sourceCursorSnapshot(cursor),
+      error: pollError,
+    };
+  }
+
+  private validateReceipt(
+    receipt: SourceReceipt,
+    observationMode: ObservationMode,
+  ): void {
     const issues: string[] = [];
     const source = this.config.sources.find(
       (candidate) => candidate.id === receipt.sourceId,
@@ -356,9 +764,9 @@ export class ConduitApplication {
       if (receipt.ref !== source.ref) {
         issues.push(`ref must match source '${source.id}' (${source.ref})`);
       }
-      if (!source.observationModes.includes("synthetic")) {
+      if (!source.observationModes.includes(observationMode)) {
         issues.push(
-          `source '${source.id}' does not allow synthetic observations`,
+          `source '${source.id}' does not allow ${observationMode} observations`,
         );
       }
     }
@@ -443,10 +851,10 @@ function optionalReceiptString(
 }
 
 function receiptProvider(value: unknown, issues: string[]): SourceProvider {
-  if (value === "synthetic") {
+  if (value === "synthetic" || value === "github") {
     return value;
   }
-  issues.push("provider must be 'synthetic' in bootstrap phase");
+  issues.push("provider must be 'synthetic' or 'github'");
   return "synthetic";
 }
 
@@ -498,6 +906,66 @@ function nonNegativeIntegerOrDefault(
     throw new RangeError(`${name} must be a non-negative safe integer`);
   }
   return value;
+}
+
+const systemPollTimer: PollTimer = {
+  setInterval: (callback, intervalMs) =>
+    globalThis.setInterval(callback, intervalMs),
+  clearInterval: (handle) =>
+    globalThis.clearInterval(
+      handle as ReturnType<typeof globalThis.setInterval>,
+    ),
+};
+
+function shortestPollInterval(config: ConduitConfig): number {
+  const intervals = config.sources
+    .filter(
+      (source) =>
+        source.provider === "github" &&
+        source.observationModes.includes("poll"),
+    )
+    .map((source) => source.pollIntervalMs)
+    .filter((interval): interval is number => interval !== undefined);
+  return intervals.length === 0
+    ? DEFAULT_POLL_INTERVAL_MS
+    : Math.min(...intervals);
+}
+
+function isPollDue(
+  cursor: SourceCursor | undefined,
+  intervalMs: number,
+  now: Date,
+): boolean {
+  if (cursor === undefined) {
+    return true;
+  }
+  const lastPolledAt = Date.parse(cursor.lastPolledAt);
+  return (
+    Number.isNaN(lastPolledAt) || now.getTime() - lastPolledAt >= intervalMs
+  );
+}
+
+function sourceCursorIdentity(
+  source: SourceConfig,
+): Pick<SourceCursor, "sourceId" | "provider" | "repository" | "ref"> {
+  return {
+    sourceId: source.id,
+    provider: source.provider,
+    repository: source.repository,
+    ref: source.ref,
+  };
+}
+
+function matchingCursor(
+  source: SourceConfig,
+  cursor: SourceCursor | undefined,
+): cursor is SourceCursor {
+  return (
+    cursor !== undefined &&
+    cursor.provider === source.provider &&
+    cursor.repository === source.repository &&
+    cursor.ref === source.ref
+  );
 }
 
 function nonEmptyString(value: unknown): value is string {

@@ -16,10 +16,13 @@ import type {
   JsonObject,
   PlannedAction,
   ReceiptSnapshot,
+  SourceCursor,
+  SourceCursorSnapshot,
+  SourcePollError,
   SourceReceipt,
 } from "./types.ts";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 type SqlRow = Record<string, unknown>;
 type RunMetadata = { readonly changes: number };
@@ -56,6 +59,7 @@ export class EventLedger {
    * @param event Canonical event derived from the receipt, or undefined when it is not green.
    * @param plans Action plans routed from the canonical event.
    * @param receivedAt Local receipt timestamp.
+   * @param sourceCursor Poll cursor to persist with the receipt, or undefined for non-polling input.
    * @returns Insert and deduplication details visible to the application.
    */
   recordReceiptAndPlans(
@@ -63,6 +67,7 @@ export class EventLedger {
     event: CanonicalEvent | undefined,
     plans: readonly PlannedAction[],
     receivedAt: Date,
+    sourceCursor: SourceCursor | undefined = undefined,
   ): IngestionResult {
     const receivedAtIso = toIso(receivedAt);
     let receiptAccepted = false;
@@ -103,6 +108,9 @@ export class EventLedger {
       receiptAccepted = receiptResult.changes === 1;
 
       if (!receiptAccepted || event === undefined) {
+        if (sourceCursor !== undefined) {
+          this.upsertSourceCursorUnsafe(sourceCursor);
+        }
         return;
       }
 
@@ -202,6 +210,9 @@ export class EventLedger {
           plannedActionIds.push(plan.planId);
         }
       }
+      if (sourceCursor !== undefined) {
+        this.upsertSourceCursorUnsafe(sourceCursor);
+      }
     });
 
     transaction();
@@ -212,6 +223,75 @@ export class EventLedger {
       eventKey: event?.eventKey,
       plannedActionIds,
     };
+  }
+
+  /**
+   * Persist a source cursor when a poll returned no new observation or failed.
+   *
+   * @param cursor Source cursor and health state to retain.
+   * @returns The cursor after it was durably persisted.
+   */
+  recordSourceCursor(cursor: SourceCursor): SourceCursor {
+    const transaction = this.database.transaction(() => {
+      this.upsertSourceCursorUnsafe(cursor);
+    });
+    transaction();
+    return this.getSourceCursor(cursor.sourceId) ?? cursor;
+  }
+
+  /**
+   * Return the durable cursor for one configured source.
+   *
+   * @param sourceId Configured source identifier.
+   * @returns The source cursor, or undefined before its first poll attempt.
+   */
+  getSourceCursor(sourceId: string): SourceCursor | undefined {
+    const row = this.database
+      .query(
+        `SELECT
+           source_id,
+           provider,
+           repository,
+           ref,
+           provider_cursor,
+           head_sha,
+           etag,
+           last_modified,
+           last_successful_poll_at,
+           last_polled_at,
+           last_error_json
+         FROM source_cursors
+         WHERE source_id = ?`,
+      )
+      .get(sourceId) as SqlRow | null;
+    return row === null ? undefined : sourceCursorFromRow(row);
+  }
+
+  /**
+   * Return all durable source cursors in source identifier order.
+   *
+   * @returns Read-only source cursor and health projections.
+   */
+  listSourceCursors(): readonly SourceCursorSnapshot[] {
+    const rows = this.database
+      .query(
+        `SELECT
+           source_id,
+           provider,
+           repository,
+           ref,
+           provider_cursor,
+           head_sha,
+           etag,
+           last_modified,
+           last_successful_poll_at,
+           last_polled_at,
+           last_error_json
+         FROM source_cursors
+         ORDER BY source_id ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map((row) => sourceCursorSnapshot(sourceCursorFromRow(row)));
   }
 
   /**
@@ -545,6 +625,7 @@ export class EventLedger {
       config,
       receipts: this.listReceipts(),
       events: this.listEvents(),
+      sourceCursors: this.listSourceCursors(),
       actions: this.listActions(),
     };
   }
@@ -633,9 +714,71 @@ export class EventLedger {
           `);
           this.database.exec(`PRAGMA user_version = ${version}`);
         }
+        if (version === 2) {
+          this.database.exec(`
+            CREATE TABLE IF NOT EXISTS source_cursors (
+              source_id TEXT PRIMARY KEY NOT NULL,
+              provider TEXT NOT NULL,
+              repository TEXT NOT NULL,
+              ref TEXT NOT NULL,
+              provider_cursor TEXT,
+              head_sha TEXT,
+              etag TEXT,
+              last_modified TEXT,
+              last_successful_poll_at TEXT,
+              last_polled_at TEXT NOT NULL,
+              last_error_json TEXT
+            );
+          `);
+          this.database.exec(`PRAGMA user_version = ${version}`);
+        }
       }
     });
     transaction();
+  }
+
+  private upsertSourceCursorUnsafe(cursor: SourceCursor): void {
+    this.database.run(
+      `INSERT INTO source_cursors (
+         source_id,
+         provider,
+         repository,
+         ref,
+         provider_cursor,
+         head_sha,
+         etag,
+         last_modified,
+         last_successful_poll_at,
+         last_polled_at,
+         last_error_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(source_id) DO UPDATE SET
+         provider = excluded.provider,
+         repository = excluded.repository,
+         ref = excluded.ref,
+         provider_cursor = excluded.provider_cursor,
+         head_sha = excluded.head_sha,
+         etag = excluded.etag,
+         last_modified = excluded.last_modified,
+         last_successful_poll_at = excluded.last_successful_poll_at,
+         last_polled_at = excluded.last_polled_at,
+         last_error_json = excluded.last_error_json`,
+      [
+        cursor.sourceId,
+        cursor.provider,
+        cursor.repository,
+        cursor.ref,
+        cursor.providerCursor ?? null,
+        cursor.headSha ?? null,
+        cursor.etag ?? null,
+        cursor.lastModified ?? null,
+        cursor.lastSuccessfulPollAt ?? null,
+        cursor.lastPolledAt,
+        cursor.lastError === undefined
+          ? null
+          : JSON.stringify(cursor.lastError),
+      ],
+    );
   }
 
   private recoverExpiredLeasesUnsafe(nowIso: string): number {
@@ -771,6 +914,46 @@ function toIso(date: Date): string {
     throw new RangeError("date must be valid");
   }
   return date.toISOString();
+}
+
+/**
+ * Redact opaque provider cursor values for operator-facing projections.
+ *
+ * @param cursor Durable runtime cursor returned by the source ledger.
+ * @returns A snapshot containing presence flags instead of opaque cursor values.
+ */
+export function sourceCursorSnapshot(
+  cursor: SourceCursor,
+): SourceCursorSnapshot {
+  return {
+    sourceId: cursor.sourceId,
+    provider: cursor.provider,
+    repository: cursor.repository,
+    ref: cursor.ref,
+    hasProviderCursor: cursor.providerCursor !== undefined,
+    hasEtag: cursor.etag !== undefined,
+    hasLastModified: cursor.lastModified !== undefined,
+    headSha: cursor.headSha,
+    lastSuccessfulPollAt: cursor.lastSuccessfulPollAt,
+    lastPolledAt: cursor.lastPolledAt,
+    lastError: cursor.lastError,
+  };
+}
+
+function sourceCursorFromRow(row: SqlRow): SourceCursor {
+  return {
+    sourceId: stringColumn(row, "source_id"),
+    provider: stringColumn(row, "provider") as SourceCursor["provider"],
+    repository: stringColumn(row, "repository"),
+    ref: stringColumn(row, "ref"),
+    providerCursor: nullableStringColumn(row, "provider_cursor"),
+    headSha: nullableStringColumn(row, "head_sha"),
+    etag: nullableStringColumn(row, "etag"),
+    lastModified: nullableStringColumn(row, "last_modified"),
+    lastSuccessfulPollAt: nullableStringColumn(row, "last_successful_poll_at"),
+    lastPolledAt: stringColumn(row, "last_polled_at"),
+    lastError: nullableJson<SourcePollError>(row, "last_error_json"),
+  };
 }
 
 function canonicalEventFromRow(row: SqlRow): CanonicalEvent {

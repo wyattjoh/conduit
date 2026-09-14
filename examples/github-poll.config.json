@@ -1,0 +1,30 @@
+{
+  "$schema": "../schemas/conduit-config.v1.schema.json",
+  "version": 1,
+  "secrets": [{ "name": "github-source-token" }],
+  "sources": [
+    {
+      "id": "devenv-agents-main",
+      "provider": "github",
+      "repository": "example/devenv-agents",
+      "ref": "refs/heads/main",
+      "observationModes": ["poll"],
+      "secretRef": "github-source-token"
+    }
+  ],
+  "routes": [
+    {
+      "id": "record-green-github-revision",
+      "sourceId": "devenv-agents-main",
+      "predicate": { "state": "green" },
+      "actionIds": ["record-revision"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "record-revision",
+      "kind": "record",
+      "label": "recorded GitHub main revision"
+    }
+  ]
+}

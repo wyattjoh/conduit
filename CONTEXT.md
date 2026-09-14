@@ -2,15 +2,19 @@
 
 ## Source
 
-A **source** is a configured origin of observations. It identifies the provider, repository, and watched ref that define the scope of what Conduit may learn.
+A **source** is a configured origin of observations. It identifies the provider, repository, and watched ref that define the scope of what Conduit may learn. GitHub sources may enable the injected `poll` observation mode and default to a five-minute polling interval.
 
 ## Observation
 
-An **observation** is a provider-specific statement about a revision. It may arrive through a webhook, a scheduled poll, or a synthetic input.
+An **observation** is a provider-specific statement about a revision. It may arrive through a webhook, a scheduled poll, or a synthetic input. A GitHub poll includes the branch head, the repository's required-check names, and check runs whose SHA is evaluated exactly.
 
 ## Receipt
 
-A **receipt** is the durable record of one observation delivery. Receipt identity belongs to the delivery mechanism and remains distinct from the revision identity.
+A **receipt** is the durable record of one observation delivery. Receipt identity belongs to the delivery mechanism and remains distinct from the revision identity. Poll receipts and source cursors are committed together with any resulting canonical event and action plans.
+
+## Source cursor
+
+A **source cursor** is the durable provider position and health projection for a polling source. Runtime state carries conditional request values, the last successful branch SHA, the last poll timestamps, and bounded failure evidence without replacing a successful cursor after an error. Operator snapshots expose only presence flags for opaque conditional values.
 
 ## Canonical event
 

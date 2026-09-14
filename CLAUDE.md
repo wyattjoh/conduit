@@ -15,11 +15,12 @@ Conduit is a portable Bun and TypeScript service for turning trusted source obse
 - `src/config.ts` owns versioned configuration parsing and cross-reference validation.
 - `src/ledger.ts` owns transactional SQLite state and lease recovery.
 - `src/routing.ts` owns canonical event identity and deterministic route selection.
-- `src/application.ts` composes the domain modules.
+- `src/github.ts` owns the injected GitHub polling contract, exact-check evaluation, and bounded provider errors.
+- `src/application.ts` composes the domain modules and source polling seam.
 - `src/executors.ts` contains the bootstrap recording adapter.
 - `src/cli.ts` is the operator-facing executable.
 
-The bootstrap phase supports synthetic observations and recording actions only. Do not add forge, host, or agent authority to this phase without an explicit ticket.
+The current phase supports synthetic observations, injected GitHub polling, and recording actions only. GitHub polling is read-only at the provider boundary; do not add forge mutation, host, or agent authority without an explicit ticket.
 
 ## TypeScript conventions
 

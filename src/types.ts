@@ -18,12 +18,64 @@ export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
 /**
  * Provider identity used by a source receipt and its canonical event.
  */
-export type SourceProvider = "synthetic";
+export type SourceProvider = "synthetic" | "github";
 
 /**
  * Observation mechanisms a source may expose to the runtime.
  */
-export type ObservationMode = "synthetic";
+export type ObservationMode = "synthetic" | "poll";
+
+/**
+ * Lifecycle state reported for a GitHub check run.
+ */
+export type GitHubCheckStatus =
+  | "queued"
+  | "in_progress"
+  | "pending"
+  | "completed";
+
+/**
+ * Terminal conclusion values reported for a GitHub check run.
+ */
+export type GitHubCheckConclusion =
+  | "success"
+  | "failure"
+  | "neutral"
+  | "cancelled"
+  | "skipped"
+  | "timed_out"
+  | "action_required"
+  | "stale"
+  | "startup_failure"
+  | "unknown";
+
+/**
+ * Classification applied to a failed source poll.
+ */
+export type SourcePollErrorKind =
+  | "authentication"
+  | "forbidden"
+  | "not-found"
+  | "rate-limited"
+  | "unavailable"
+  | "invalid-response"
+  | "unknown";
+
+/**
+ * Bounded evidence describing why a source poll failed.
+ */
+export interface SourcePollError {
+  /** Stable failure category used for retry and operator reporting. */
+  readonly kind: SourcePollErrorKind;
+  /** Bounded provider or validation message. */
+  readonly message: string;
+  /** Whether retrying the same poll may succeed later. */
+  readonly retryable: boolean;
+  /** HTTP status associated with the failure, when available. */
+  readonly statusCode: number | undefined;
+  /** Timestamp at which the failure was recorded. */
+  readonly occurredAt: string;
+}
 
 /**
  * Promotion state used when deciding whether an observation becomes a canonical event.
@@ -58,8 +110,167 @@ export interface SourceConfig {
   readonly ref: string;
   /** Enabled observation mechanisms. */
   readonly observationModes: readonly ObservationMode[];
+  /** Poll interval in milliseconds, or undefined for non-polling sources. */
+  readonly pollIntervalMs: number | undefined;
   /** Named credential reference, if this adapter requires one. */
   readonly secretRef: string | undefined;
+}
+
+/**
+ * A normalized check run returned by an injected GitHub source provider.
+ */
+export interface GitHubCheckRun {
+  /** Check name or status context. */
+  readonly name: string;
+  /** Revision to which this check run belongs. */
+  readonly sha: string;
+  /** Current lifecycle state of the check run. */
+  readonly status: GitHubCheckStatus;
+  /** Terminal conclusion, or undefined while the run is active. */
+  readonly conclusion: GitHubCheckConclusion | undefined;
+}
+
+/**
+ * Durable source cursor and health state supplied to a polling provider.
+ *
+ * Opaque conditional values are runtime state and must not be exposed in operator snapshots.
+ */
+export interface SourceCursor {
+  /** Configured source identifier. */
+  readonly sourceId: string;
+  /** Provider owning the source. */
+  readonly provider: SourceProvider;
+  /** Provider repository identity. */
+  readonly repository: string;
+  /** Watched branch or ref. */
+  readonly ref: string;
+  /** Provider-specific conditional cursor, when available. */
+  readonly providerCursor: string | undefined;
+  /** Last branch revision observed successfully. */
+  readonly headSha: string | undefined;
+  /** Last entity tag used for conditional requests. */
+  readonly etag: string | undefined;
+  /** Last modification timestamp used for conditional requests. */
+  readonly lastModified: string | undefined;
+  /** Timestamp of the most recent successful provider observation. */
+  readonly lastSuccessfulPollAt: string | undefined;
+  /** Timestamp of the most recent poll attempt. */
+  readonly lastPolledAt: string;
+  /** Most recent bounded provider error, if the last poll failed. */
+  readonly lastError: SourcePollError | undefined;
+}
+
+/**
+ * Redacted source cursor projection safe for operator snapshots and CLI output.
+ */
+export interface SourceCursorSnapshot {
+  /** Configured source identifier. */
+  readonly sourceId: string;
+  /** Provider owning the source. */
+  readonly provider: SourceProvider;
+  /** Provider repository identity. */
+  readonly repository: string;
+  /** Watched branch or ref. */
+  readonly ref: string;
+  /** Whether a provider-specific conditional cursor is stored. */
+  readonly hasProviderCursor: boolean;
+  /** Whether an entity tag is stored for conditional requests. */
+  readonly hasEtag: boolean;
+  /** Whether a last-modified value is stored for conditional requests. */
+  readonly hasLastModified: boolean;
+  /** Last branch revision observed successfully. */
+  readonly headSha: string | undefined;
+  /** Timestamp of the most recent successful provider observation. */
+  readonly lastSuccessfulPollAt: string | undefined;
+  /** Timestamp of the most recent poll attempt. */
+  readonly lastPolledAt: string;
+  /** Most recent bounded provider error, if the last poll failed. */
+  readonly lastError: SourcePollError | undefined;
+}
+
+/**
+ * Request sent to the injected GitHub source provider for one configured source.
+ */
+export interface GitHubPollRequest {
+  /** Configured GitHub source being observed. */
+  readonly source: SourceConfig;
+  /** Last durable cursor, or undefined before the first poll. */
+  readonly cursor: SourceCursor | undefined;
+}
+
+/**
+ * Normalized GitHub branch and required-check observation returned by a provider.
+ */
+export interface GitHubPollResponse {
+  /** Whether the provider returned a new relevant branch/check observation. */
+  readonly status: "changed" | "not-modified";
+  /** Branch head revision when status is changed. */
+  readonly sha: string | undefined;
+  /** Required check names for the repository policy at the observed revision. */
+  readonly requiredChecks: readonly string[];
+  /** Check runs used to evaluate the exact revision. */
+  readonly checkRuns: readonly GitHubCheckRun[];
+  /** Entity tag for the next conditional request, when available. */
+  readonly etag: string | undefined;
+  /** Last-modified value for the next conditional request, when available. */
+  readonly lastModified: string | undefined;
+  /** Provider-specific cursor for the next request, when available. */
+  readonly providerCursor: string | undefined;
+  /** Provider observation timestamp, or undefined when unavailable. */
+  readonly observedAt: string | undefined;
+  /** Provider observation identifier, when one exists. */
+  readonly deliveryId: string | undefined;
+}
+
+/**
+ * Injected boundary used to observe GitHub branch heads and required checks.
+ */
+export interface GitHubSourceProvider {
+  /**
+   * Poll one configured GitHub source using its last successful cursor.
+   *
+   * @param request Source identity and durable conditional cursor.
+   * @returns A changed observation or an explicit not-modified result.
+   */
+  poll(request: GitHubPollRequest): Promise<GitHubPollResponse>;
+}
+
+/**
+ * Result of one source poll, including durable ingestion and health evidence.
+ */
+export interface SourcePollResult {
+  /** Configured source identifier. */
+  readonly sourceId: string;
+  /** Outcome of the provider poll and exact-check evaluation. */
+  readonly status: "green" | "not-green" | "not-modified" | "error";
+  /** Observed revision when the provider returned one. */
+  readonly sha: string | undefined;
+  /** Newly persisted poll receipt, when one was created. */
+  readonly receiptId: string | undefined;
+  /** Receipt/event/action insertion details, when an observation was persisted. */
+  readonly ingestion: IngestionResult | undefined;
+  /** Redacted durable cursor after this poll attempt. */
+  readonly cursor: SourceCursorSnapshot;
+  /** Bounded error evidence when status is error. */
+  readonly error: SourcePollError | undefined;
+}
+
+/**
+ * Timer boundary used by the recurring source-poll scheduler.
+ */
+export interface PollTimer {
+  /** Schedule recurring callback execution. */
+  setInterval(callback: () => void, intervalMs: number): unknown;
+  /** Cancel a previously scheduled callback. */
+  clearInterval(handle: unknown): void;
+}
+
+/**
+ * Handle used to stop a recurring source-poll scheduler.
+ */
+export interface PollingHandle {
+  /** Stop future polling and resolve after in-flight cycles drain; repeated calls return the same promise. */
+  stop(): Promise<void>;
 }
 
 /**
@@ -380,6 +591,8 @@ export interface ApplicationSnapshot {
   readonly receipts: readonly ReceiptSnapshot[];
   /** Durable canonical events in creation order. */
   readonly events: readonly EventSnapshot[];
+  /** Redacted durable source cursors in source identifier order. */
+  readonly sourceCursors: readonly SourceCursorSnapshot[];
   /** Durable action plans in creation order. */
   readonly actions: readonly ActionSnapshot[];
 }

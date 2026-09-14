@@ -13,11 +13,16 @@ import type {
 } from "./types.ts";
 
 const CONFIG_VERSION = 1 as const;
+
+/**
+ * Default interval for scheduled GitHub source polling.
+ */
+export const DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1_000;
 const DEFAULT_OUTCOME_BYTES = 4_096;
 const MIN_OUTCOME_BYTES = 128;
 const MAX_OUTCOME_BYTES = 1_048_576;
-const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic"]);
-const OBSERVATION_MODES = new Set<ObservationMode>(["synthetic"]);
+const SOURCE_PROVIDERS = new Set<SourceProvider>(["synthetic", "github"]);
+const OBSERVATION_MODES = new Set<ObservationMode>(["synthetic", "poll"]);
 const EVENT_STATES = new Set<EventState>(["green", "not-green"]);
 const SECRET_VALUE_KEYS = new Set([
   "value",
@@ -230,7 +235,15 @@ function parseSources(value: unknown, issues: string[]): SourceConfig[] {
 
     assertKnownKeys(
       record,
-      ["id", "provider", "repository", "ref", "observationModes", "secretRef"],
+      [
+        "id",
+        "provider",
+        "repository",
+        "ref",
+        "observationModes",
+        "pollIntervalMs",
+        "secretRef",
+      ],
       path,
       issues,
     );
@@ -252,6 +265,11 @@ function parseSources(value: unknown, issues: string[]): SourceConfig[] {
       path,
       issues,
     );
+    const pollIntervalMs = optionalPositiveInteger(
+      record.pollIntervalMs,
+      `${path}.pollIntervalMs`,
+      issues,
+    );
     const secretRef = optionalString(
       record.secretRef,
       `${path}.secretRef`,
@@ -265,10 +283,34 @@ function parseSources(value: unknown, issues: string[]): SourceConfig[] {
       ref !== undefined &&
       observationModes !== undefined
     ) {
-      if (provider === "synthetic" && !observationModes.includes("synthetic")) {
-        issues.push(
-          `${path}.observationModes must include 'synthetic' for a synthetic source`,
-        );
+      if (provider === "synthetic") {
+        if (!observationModes.includes("synthetic")) {
+          issues.push(
+            `${path}.observationModes must include 'synthetic' for a synthetic source`,
+          );
+        }
+        if (observationModes.includes("poll")) {
+          issues.push(
+            `${path}.observationModes cannot include 'poll' for a synthetic source`,
+          );
+        }
+        if (pollIntervalMs !== undefined) {
+          issues.push(
+            `${path}.pollIntervalMs is only supported for GitHub sources`,
+          );
+        }
+      }
+      if (provider === "github") {
+        if (!observationModes.includes("poll")) {
+          issues.push(
+            `${path}.observationModes must include 'poll' for a GitHub source`,
+          );
+        }
+        if (observationModes.includes("synthetic")) {
+          issues.push(
+            `${path}.observationModes cannot include 'synthetic' for a GitHub source`,
+          );
+        }
       }
       sources.push({
         id,
@@ -276,6 +318,10 @@ function parseSources(value: unknown, issues: string[]): SourceConfig[] {
         repository,
         ref,
         observationModes,
+        pollIntervalMs:
+          provider === "github"
+            ? (pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
+            : pollIntervalMs,
         secretRef,
       });
     }
@@ -582,6 +628,21 @@ function positiveInteger(
     issues.push(
       `${path} must be an integer from ${MIN_OUTCOME_BYTES} through ${MAX_OUTCOME_BYTES}`,
     );
+    return undefined;
+  }
+  return value;
+}
+
+function optionalPositiveInteger(
+  value: unknown,
+  path: string,
+  issues: string[],
+): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    issues.push(`${path} must be a positive safe integer`);
     return undefined;
   }
   return value;

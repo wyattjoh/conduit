@@ -1,5 +1,6 @@
 export {
   ConfigValidationError,
+  DEFAULT_POLL_INTERVAL_MS,
   configToJson,
   loadConfig,
   parseConfig,
@@ -7,11 +8,23 @@ export {
 export {
   ConduitApplication,
   ReceiptValidationError,
+  SourcePollValidationError,
   defaultApplicationOptions,
   parseSourceReceipt,
 } from "./application.ts";
+export {
+  GitHubProviderError,
+  classifyGitHubProviderError,
+  githubRevisionState,
+  isGitHubRevisionGreen,
+  parseGitHubPollResponse,
+} from "./github.ts";
 export { RecordingActionExecutor } from "./executors.ts";
-export { EventLedger, LeaseLostError } from "./ledger.ts";
+export {
+  EventLedger,
+  LeaseLostError,
+  sourceCursorSnapshot,
+} from "./ledger.ts";
 export {
   actionPlanId,
   canonicalEventKey,
@@ -36,17 +49,30 @@ export type {
   EventPredicate,
   EventSnapshot,
   EventState,
+  GitHubCheckConclusion,
+  GitHubCheckRun,
+  GitHubCheckStatus,
+  GitHubPollRequest,
+  GitHubPollResponse,
+  GitHubSourceProvider,
   IngestionResult,
   JsonObject,
   JsonPrimitive,
   JsonValue,
   ObservationMode,
   PlannedAction,
+  PollingHandle,
+  PollTimer,
   ReceiptSnapshot,
   RecordingInvocation,
   RouteConfig,
   SecretConfig,
   SourceConfig,
+  SourceCursor,
+  SourceCursorSnapshot,
+  SourcePollError,
+  SourcePollErrorKind,
+  SourcePollResult,
   SourceProvider,
   SourceReceipt,
 } from "./types.ts";

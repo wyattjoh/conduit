@@ -27,16 +27,49 @@
         "required": ["id", "provider", "repository", "ref", "observationModes"],
         "properties": {
           "id": { "type": "string", "minLength": 1 },
-          "provider": { "const": "synthetic" },
+          "provider": { "enum": ["synthetic", "github"] },
           "repository": { "type": "string", "minLength": 1 },
           "ref": { "type": "string", "minLength": 1 },
           "observationModes": {
             "type": "array",
             "minItems": 1,
-            "items": { "const": "synthetic" }
+            "items": { "enum": ["synthetic", "poll"] }
+          },
+          "pollIntervalMs": {
+            "type": "integer",
+            "minimum": 1
           },
           "secretRef": { "type": "string", "minLength": 1 }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "provider": { "const": "github" } }
+            },
+            "then": {
+              "properties": {
+                "observationModes": {
+                  "contains": { "const": "poll" },
+                  "not": { "contains": { "const": "synthetic" } }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "provider": { "const": "synthetic" } }
+            },
+            "then": {
+              "properties": {
+                "observationModes": {
+                  "contains": { "const": "synthetic" },
+                  "not": { "contains": { "const": "poll" } }
+                },
+                "pollIntervalMs": false
+              }
+            }
+          }
+        ]
       }
     },
     "routes": {
@@ -53,7 +86,7 @@
             "additionalProperties": false,
             "properties": {
               "state": { "enum": ["green", "not-green"] },
-              "provider": { "const": "synthetic" },
+              "provider": { "enum": ["synthetic", "github"] },
               "repository": { "type": "string", "minLength": 1 },
               "ref": { "type": "string", "minLength": 1 },
               "sha": { "type": "string", "minLength": 1 }

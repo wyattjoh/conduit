@@ -84,7 +84,7 @@ function makeFixture(): {
   const remote = join(root, "remote.git");
   const seed = join(root, "seed");
   const checkout = join(root, "checkout");
-  runGit(root, ["init", "--bare", remote]);
+  runGit(root, ["init", "--bare", "--initial-branch=main", remote]);
   runGit(root, ["init", seed]);
   runGit(seed, ["config", "user.email", "fixture@example.test"]);
   runGit(seed, ["config", "user.name", "Fixture"]);
